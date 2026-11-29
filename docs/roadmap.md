@@ -4180,3 +4180,28 @@ Reads 1 to 5 re-ran on Nov 3's build with the same result (`nov3/reads-change.js
   - the day-of list gains the amendments tail's payload through Jan 9.
   - Reconcile 287 / 408 / 695 at open, 287 / 409 / 696 at close.
 - **Also notes now run through HO 840.**
+
+**Also (HO 841): why ten lobbying combos are short. Late arrivals, and the forward sync still leaks.** A read-only probe found every missing filing by window counts against lda.gov, diffed uuids both ways and classified each one. Nothing was built. On `841-review` from `6e18190`.
+
+- **HO 840's close, taken:**
+  - the Nov 28 and Nov 29 ticks stored 4,859 and 4,358; 2026 Q3 finished at `2026-11-28T14:04:19-05:00` and Q4 began;
+  - the 16-GET read found ten combos 307 short, every one below its frontier;
+  - `6e18190` was pushed `a843c4e..6e18190` at 12:03:43 PM MT Nov 29, no force;
+  - Production record `8149894933`, READY at 12:04:25 PM MT;
+  - `/api/health` 200, 18 routes;
+  - `wt840`, `wt840base` and `wt840pc` removed.
+- **STEP 0 held, claims 1 to 7.** `page_size=1` is honoured, `cron_runs` reaches back to Jul 9, and no count had moved since 11:47 AM. Flagged: the old code never caught a late filing, since it skipped `dtMs <= MAX(dt_posted)`, so the handoff's one-day catch window never existed.
+- **The findings:**
+  - 307 missing filings found in 683 GETs, every combo reconciled: **265 L, 42 S?, 0 S, 0 R.** The verdict is **leaks**.
+  - The L lags (the walked-past ingest less `dt_posted`, a floor): 20 minutes to 353 days, median 13.3 h, 256 under 72 h. 198 were passed by runs that finished without a cut.
+  - The S?: the 40 from the Jul 7 backfill all straddle a 25-row page boundary, where chance gives about 2. lda.gov's order among filings sharing a second shifts between offset pages, a second leak that HO 840's paging keeps. The other 2 sit away from their runs' cuts.
+  - One stored 2026 Q3 filing now returns 404 on lda.gov.
+  - § 2: the four 72-hour live-edge windows match at 1:03 PM. 3A wasn't read, and the Dec 1 re-read is owed.
+- **The reviews:** before any § 1 GET, 3 lenses, each finding followed by a refuter: 25 claimed, 20 confirmed and fixed. Counts now keep their page, each run ends with a re-check and a reconcile, and the ledger has a fixed path. Then 3 skeptics read the verdict: none refuted it. Their strongest alternative, offset-pagination skips, places 5 of 202 L at a page edge, against about 16 by chance.
+- **The docs:**
+  - the probe, `docs/probes/841-lda-gaps.md` and `.json`;
+  - the gap-fill line's cause clause becomes the reading, and its proposal puts a uuid-deduped, count-gated look-back of 4 days or more first;
+  - an oddities entry;
+  - SKILL's `sync:lda` line gains one sentence.
+  - Reconcile 287 / 410 / 697 at open and at close.
+- **Also notes now run through HO 841.**

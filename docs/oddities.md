@@ -288,3 +288,28 @@ A smaller trap rode along: **3.45.1 and 3.47.0 print one plan line differently.*
 - Count the table rows it passes, every entry up to its last row's key, beside the rows a selective index would fetch, and choose by the count.
 - A warm timing can't tell 161 rows from 9,059. A first touch can, but it can't be had on demand.
 - `check:bills-plans` now holds each stage's row list to 2,000 table rows.
+
+## lda.gov lists a filing after the sync has walked past its `dt_posted`, and a frontier dedup can't see it (HO 841, Nov 2026)
+
+**The leak.** HO 841's probe (`docs/probes/841-lda-gaps.md`) found 265 lobbying filings that lda.gov now lists but never listed while the sync walked past them.
+- No stored filing sits at their second.
+- The store's next later filing was ingested by a walk after their `dt_posted`. 198 of those walks finished their combo without hitting the deadline.
+- **The lag,** the walk less `dt_posted`, is a floor on how late each became visible: 20 minutes to 353 days, median 13.3 h, 247 under a day.
+- Seven 2026 Q3 filings posted Sep 18 to 19 were still invisible 75 to 84 h later.
+- The detail record carries `dt_posted` and nothing that says when the filing appeared.
+
+**What it defeats.** HO 840 starts each request one minute before the frontier, and the old code started the day before. Neither covers it, because both then dedup against the frontier:
+- the old code skipped `dtMs <= MAX(dt_posted)`;
+- HO 840 skips `dtMs < MAX(dt_posted)`, and reads the uuid only at the frontier's own second.
+
+A re-listed window is dropped whole. The overlap only ever mattered for the frontier's own second.
+
+**A second leak, in the walk itself.** The 40 filings lost in one continuous backfill walk each share their second with a stored filing, and every one of those same-second groups straddles a 25-row page boundary. Chance alone gives about 2.
+- So lda.gov orders filings that share a second differently from one page request to the next. A pair split across two pages can come back as one filing twice and the other never.
+- Reading the same page twice, as HO 840 did, shows it unchanged. Two requests whose pages split one shared second are what show the move.
+
+**The rule:** a resume keyed on "everything after the newest stored timestamp" assumes the source publishes in timestamp order. lda.gov doesn't, so the frontier is only where the walk got to, not a line below which nothing more can arrive.
+- **A look-back has to dedup by uuid,** or it re-lists the window and throws the window away.
+- **It has to reach past the observed lag.**
+- **Below the look-back, only a count against the source's** (HO 840's close, HO 841's windows) shows what arrived later still.
+- **Offset paging over a non-unique order isn't a stable walk.** Where filings share a second, a page break between them can drop one, in any version of the sync.
