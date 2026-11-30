@@ -29,7 +29,9 @@ export const maxDuration = 300;
 // writes under the 300s ceiling. HO 580 removed the rollup precompute from this
 // route (it now lives in /api/cron/lda-rollup on its own schedule), so the sync
 // owns its full page budget instead of reserving ~220s the rollup could never
-// actually get on a day with new filings.
+// actually get on a day with new filings. HO 842: inside that budget the forward
+// walk stops at 220s (LDA_GAP_RESERVE_MS, 60s, less), and the gap lister runs
+// from wherever the walk stopped to 280s, at most LDA_GAP_MAX_GETS GETs.
 const LDA_BUDGET_MS = 280_000;
 
 function authorize(request: Request): NextResponse | null {
@@ -80,6 +82,16 @@ async function handle(request: Request) {
       // "No filings match" — the exact wrong answer this arc removed. Expected 0.
       if (r.namesUnreachable > 0) {
         parts.push(`names-unreachable: ${r.namesUnreachable} filing(s) invisible to search`);
+      }
+      // HO 842 — the gap lister's findings. A fill is news (the forward walk
+      // leaked); a store-only uuid is a filing lda.gov no longer lists, never
+      // deleted here; an unresolved window is a shortfall the tick couldn't
+      // fill, which the next tick re-counts.
+      if (r.gaps) {
+        if (r.gaps.inserted > 0) parts.push(`lda gaps: ${r.gaps.inserted} inserted`);
+        if (r.gaps.storeOnly.length > 0) parts.push(`lda store-only: ${r.gaps.storeOnly.join(", ")}`);
+        if (r.gaps.unresolved > 0) parts.push(`lda gaps unresolved: ${r.gaps.unresolved}`);
+        if (r.gaps.error) parts.push(`lda gaps error: ${r.gaps.error}`);
       }
       const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
       return { payload: { ...r }, chronicErr };

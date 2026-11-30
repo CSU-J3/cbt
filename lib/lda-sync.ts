@@ -42,6 +42,10 @@
 // for good (2026 Q3's 11:23:18 pair, STEP 0). A caught-up combo whose filtered
 // count runs past one page is passed over after its first page, when that count
 // equals the stored rows at or after the same instant (guard 5: equal, never less).
+//
+// HO 842: the frontier walk above can't see what lda.gov lists after the walk has passed it, nor a filing that a
+// same-second reorder moves across a page boundary (HO 841's probe), so a count-gated gap lister runs after it in the
+// same tick (ldaGapLister, below buildFilingStatements). It inserts by uuid, never deletes, and moves no frontier.
 import { extractBillIds } from "./bill-id-extract";
 import { getCurrentCongress, lobbyingFilingYears } from "./congress";
 import { getDb } from "./db";
@@ -65,7 +69,7 @@ interface LdaActivity {
   general_issue_code_display: string | null;
   description: string | null;
 }
-interface LdaFiling {
+export interface LdaFiling {
   filing_uuid: string;
   filing_type: string;
   filing_year: number;
@@ -107,6 +111,8 @@ export interface LdaSyncResult {
   namesUnreachable: number;
   // HO 839: the previous filing year's run, present only until Feb 15 of the current Congress's first year.
   tail?: LdaTailResult;
+  // HO 842: the gap lister's reads, present when the run had a deadline (the cron).
+  gaps?: LdaGapsResult;
 }
 
 // HO 839: one run's tail, the previous filing year, its bills the previous Congress's.
@@ -476,6 +482,624 @@ function buildFilingStatements(
   return { stmts, activities, billLinks };
 }
 
+// ---- HO 842: the count-gated gap lister -------------------------------------------------------------------------
+//
+// HO 841's probe (docs/probes/841-lda-gaps.md) read the forward walk as leaking two ways, neither visible from the
+// frontier: lda.gov lists some filings only after a walk has passed their dt_posted (265 of 307 missing, lag floors
+// 20 min to 353 d, 256 under 72 h), and filings sharing a second reorder between offset pages (40, every group
+// straddling a 25-row boundary). So after the walk, inside the same tick, the lister sets the API's count of a window
+// against the store's and lists only what comes up short (841-ff-go.md ruling 4):
+//   - daily, for each combo the walk reached, [tick start − LDA_GAP_LOOKBACK_MS, F + 1 s), F the combo's stored
+//     frontier after the walk. Measured back from the tick, not from F: a filing buried at a walk becomes visible
+//     some lag L later, and the first tick after that runs within a day, so the window has to reach L + 1 day back
+//     from that tick's start; one measured from F misses it whenever F moves on in between. The longest floor in
+//     daily ticks was 84 h, so 5 days (HO 842's correction to ruling 4's 4; the Dec 1 re-read can lengthen it);
+//   - weekly, each combo whole, [LDA_GAP_START_SEC, F + 1 s) opened at month bounds as the probe did, once its
+//     sync_state key (lda_gaps_whole:{year}:{type}, the instant its last whole pass finished) is missing or older
+//     than 7 days.
+// A window is half-open on whole UTC seconds, sent with its Z. Its API count is count(after a) − count(after b), from
+// first-page GETs (ordering=dt_posted, page_size=25); its store count is the same window by julianday, as storedSince
+// does. Equal: done. Different: halve at the store's median instant in the window, or at the time midpoint when that
+// doesn't split it, until the API's count is 25 or fewer; then the counted first page is the listing. A single second
+// holding more than 25 can't be halved and its listing spans pages, where the reorder bites, so its pages are
+// re-requested up to three times, unioning uuids, until the union reaches the window's count.
+// A listed filing is written only when its uuid isn't stored anywhere, through buildFilingStatements, the walk's own
+// writes. The lister never deletes (a stored uuid the API doesn't list is reported as store-only), never rewrites (a
+// uuid stored at another dt_posted or under another combo is reported), and moves no frontier: every window ends at
+// F + 1 s or earlier, and a listed filing whose dt_posted sorts after the stored MAX(dt_posted), the string the
+// frontier is read from, is held rather than written. It stops at the tick's deadline or at LDA_GAP_MAX_GETS; an
+// unfinished window is reported unresolved, and the next tick re-counts from scratch (a filled window reads equal).
+export const LDA_GAP_LOOKBACK_MS = 5 * DAY_MS;
+export const LDA_GAP_RESERVE_MS = 60_000;
+export const LDA_GAP_MAX_GETS = 80;
+export const LDA_GAP_WHOLE_EVERY_MS = 7 * DAY_MS;
+export const LDA_GAP_KEY_PREFIX = "lda_gaps_whole:";
+// Before every filing a 2025-on combo holds, so count(after it) is the combo's total (HO 841's A0, measured there).
+export const LDA_GAP_START_SEC = Date.UTC(2000, 0, 1) / 1000;
+const LDA_GAP_PAGE = 25;
+const LDA_GAP_REREQUESTS = 3;
+
+export const ldaGapIso = (sec: number): string => new Date(sec * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+const ldaSec = (dt: string): number => Math.floor(ms(dt) / 1000);
+
+// The forward walk's deadline: the tick's, less the lister's reserve. A run with no deadline (the CLI) is unchanged.
+export function ldaWalkDeadline(deadlineMs: number | undefined): number | undefined {
+  return deadlineMs === undefined ? undefined : deadlineMs - LDA_GAP_RESERVE_MS;
+}
+
+// The daily window, [tick start − LDA_GAP_LOOKBACK_MS, F + 1 s) in whole seconds; null (read nothing) when F is
+// before its start, or nothing is stored.
+export function ldaGapDailyWindow(tickStartMs: number, frontierSec: number | null): { a: number; b: number } | null {
+  if (frontierSec === null) return null;
+  const a = Math.floor((tickStartMs - LDA_GAP_LOOKBACK_MS) / 1000);
+  const b = frontierSec + 1;
+  return b > a ? { a, b } : null;
+}
+
+// A whole pass's bounds: LDA_GAP_START_SEC, the first of each UTC month after the first stored filing's month, F + 1 s.
+export function ldaGapWholeBounds(firstSec: number, frontierSec: number): number[] {
+  const end = frontierSec + 1;
+  const first = new Date(firstSec * 1000);
+  const bounds = [LDA_GAP_START_SEC];
+  for (let k = 1; ; k++) {
+    const m = Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + k, 1) / 1000;
+    if (m >= end) break;
+    if (m > LDA_GAP_START_SEC) bounds.push(m);
+  }
+  bounds.push(end);
+  return bounds;
+}
+
+// Where a window [a, b) that came up short is halved: the store's median instant in it, or the time midpoint when the
+// median doesn't split it (or the store holds fewer than two there).
+export function ldaGapSplit(a: number, b: number, median: number | null): number {
+  if (median !== null && median > a && median < b) return median;
+  return Math.floor((a + b) / 2);
+}
+
+// The combos whose whole pass is due: no key, or a key older than LDA_GAP_WHOLE_EVERY_MS at `nowMs`. Missing keys
+// first, in the order given, then the oldest.
+export function ldaGapWholeDue(keys: readonly string[], stamps: ReadonlyMap<string, string>, nowMs: number): string[] {
+  const at = (k: string): number => {
+    const s = stamps.get(k);
+    const t = s === undefined ? Number.NaN : Date.parse(s);
+    return Number.isNaN(t) ? Number.NEGATIVE_INFINITY : t;
+  };
+  return keys
+    .filter((k) => nowMs - at(k) > LDA_GAP_WHOLE_EVERY_MS)
+    .map((k, i) => ({ k, i, t: at(k) }))
+    .sort((x, y) => (x.t === y.t ? x.i - y.i : x.t - y.t))
+    .map((x) => x.k);
+}
+
+// 12:50 to 1:15 AM MST (07:50 to 08:15 UTC): the daily tick holds the key then. The CLI's lister sends nothing in it.
+export function ldaGapQuietWindow(nowMs: number): boolean {
+  const m = Math.floor(nowMs / 60_000) % 1440;
+  return m >= 470 && m < 495;
+}
+
+export interface LdaGapCombo {
+  year: number;
+  type: string;
+}
+export const ldaGapComboName = (c: LdaGapCombo): string => `${c.year} ${c.type}`;
+export const ldaGapKey = (c: LdaGapCombo): string => `${LDA_GAP_KEY_PREFIX}${c.year}:${c.type}`;
+
+// One GET's answer: the API's count of the combo's filings at or after the instant, and the page asked for.
+export interface LdaGapPage {
+  count: number;
+  results: LdaFiling[];
+}
+// Thrown by an env's get() when the lister has to stop: the deadline, the GET cap, the quiet window or a fetch error.
+export class LdaGapStop extends Error {
+  constructor(readonly why: string) {
+    super(why);
+  }
+}
+// What a lister reads and writes, injected so check:lda-gaps runs the planner on stubs. Instants are epoch seconds.
+export interface LdaGapEnv {
+  get(c: LdaGapCombo, sec: number, page: number): Promise<LdaGapPage>;
+  gets(): number;
+  storeCount(c: LdaGapCombo, a: number, b: number): Promise<number>;
+  // The k-th (from 0) stored instant in [a, b), by instant.
+  storeNth(c: LdaGapCombo, a: number, b: number, k: number): Promise<number | null>;
+  storeRows(c: LdaGapCombo, a: number, b: number): Promise<{ uuid: string; dt: string }[]>;
+  // Each uuid stored under any combo: its combo's name and its dt_posted.
+  storedAnywhere(uuids: string[]): Promise<Map<string, { combo: string; dt: string }>>;
+  // The combo's stored MAX(dt_posted) and MIN(dt_posted), or null when it holds nothing.
+  frontier(c: LdaGapCombo): Promise<{ maxDt: string; minDt: string } | null>;
+  insert(c: LdaGapCombo, filings: LdaFiling[]): Promise<void>;
+  stamps(): Promise<Map<string, string>>;
+  stamp(c: LdaGapCombo, at: string): Promise<void>;
+}
+
+// One pass over one combo: a daily window or a whole pass. In a dry run `inserted` is what would be.
+export interface LdaGapRead {
+  combo: string;
+  a: string | null;
+  b: string | null;
+  api: number | null;
+  store: number | null;
+  gets: number;
+  inserted: string[];
+  storeOnly: string[];
+  moved: { uuid: string; apiDt: string; storedAs: string }[];
+  held: string[];
+  unresolved: { a: string; b: string; api: number | null; store: number | null; why: string }[];
+  cut: string | null;
+  skipped?: string;
+  keyWritten?: boolean;
+}
+export interface LdaGapsResult {
+  dry: boolean;
+  daily: LdaGapRead[];
+  whole: LdaGapRead[];
+  // the combos whose whole pass was due; null when the lister stopped before reading the keys
+  wholeDue: string[] | null;
+  gets: number;
+  reserveMs: number;
+  capHit: boolean;
+  deadlineHit: boolean;
+  inserted: number;
+  activities: number;
+  billLinks: number;
+  unresolved: number;
+  storeOnly: string[];
+  fetchErrors: number;
+  throttled429: number;
+  error?: string;
+  // a dry run only: each filing it would write, with its dt_posted, so a control can name a difference
+  wouldInsert?: { combo: string; uuid: string; dt: string }[];
+}
+export interface LdaGapPlan {
+  tickStartMs: number;
+  // every combo the lister may read: the walk's years × FILING_TYPES, or the CLI's --combo list
+  combos: LdaGapCombo[];
+  // the combos whose daily window is read: the ones the walk reached, or (--gaps) all of them
+  daily: LdaGapCombo[];
+  // "due": whole passes by the weekly keys; "all" (--gaps): every combo, the keys ignored
+  whole: "due" | "all";
+  dry: boolean;
+  onRead?: (kind: "daily" | "whole", r: LdaGapRead) => void;
+}
+
+const newGapRead = (c: LdaGapCombo): LdaGapRead => ({
+  combo: ldaGapComboName(c), a: null, b: null, api: null, store: null, gets: 0,
+  inserted: [], storeOnly: [], moved: [], held: [], unresolved: [], cut: null,
+});
+
+// Reads the windows between consecutive `bounds` for one combo, filling what comes up short. The windows are read from
+// the top down, each window's upper count before its lower: a filing posted while the pass reads (the live edge is past
+// every bound) can then only raise a window's API count, which costs GETs, and not lower it, which could hide a gap
+// as equal. A split's lower half is the one exception (its upper count, the split point's, is read after its lower).
+async function ldaGapPass(env: LdaGapEnv, c: LdaGapCombo, bounds: number[], frontierDt: string, r: LdaGapRead): Promise<string | null> {
+  const getsAt = env.gets();
+  const first = bounds[0]!;
+  const last = bounds[bounds.length - 1]!;
+  r.a = ldaGapIso(first);
+  r.b = ldaGapIso(last);
+  // count(after sec) with its first page, read once a pass
+  const counted = new Map<number, LdaGapPage>();
+  const count = async (sec: number): Promise<LdaGapPage> => {
+    let p = counted.get(sec);
+    if (!p) {
+      p = await env.get(c, sec, 1);
+      counted.set(sec, p);
+    }
+    return p;
+  };
+  const listedAll = new Set<string>();
+  const storeOnlyRaw: string[] = [];
+  // everything from `low` to the pass's end is finished: read equal, listed, or split and both halves finished
+  let low = last;
+
+  const list = async (a: number, b: number, api: number, ca: LdaGapPage): Promise<void> => {
+    // The window's filings are the first `extent` rows of the listing after a (ordering=dt_posted: a reorder moves rows
+    // only among filings sharing a second, so every row before b comes before every row at or past it). `extent` is
+    // known from the first page that shows a row at or past b, or that runs short: (p − 1) × 25 plus that page's rows
+    // inside the window. The count only says how many pages to read first; a count read low (a filing listed between
+    // the window's two count reads, where they straddle it) costs a page more, and never makes a short listing look
+    // whole.
+    const want = Math.max(1, Math.ceil(api / LDA_GAP_PAGE));
+    const got = new Map<string, LdaFiling>();
+    let extent = null as number | null;
+    const inWindow = (f: LdaFiling) => {
+      const s = ldaSec(f.dt_posted);
+      return s >= a && s < b;
+    };
+    const take = (rows: LdaFiling[]) => {
+      for (const f of rows) if (inWindow(f)) got.set(f.filing_uuid, f);
+    };
+    const look = (p: number, rows: LdaFiling[]) => {
+      take(rows);
+      if (extent === null && (rows.length < LDA_GAP_PAGE || rows.some((f) => ldaSec(f.dt_posted) >= b))) {
+        extent = (p - 1) * LDA_GAP_PAGE + rows.filter(inWindow).length;
+      }
+    };
+    let halted: unknown = null;
+    let pages = 1;
+    try {
+      look(1, ca.results);
+      // the pages the count says the window fills, and one more if the end still hasn't shown
+      while (extent === null && pages < want + 1) {
+        pages++;
+        look(pages, (await env.get(c, a, pages)).results);
+      }
+      // a window across pages can lose a filing to a reorder at a page break: up to three re-requests of its pages,
+      // until the union reaches the number it holds
+      const span = extent === null ? 0 : Math.max(1, Math.ceil(extent / LDA_GAP_PAGE));
+      for (let k = 0; span > 1 && k < LDA_GAP_REREQUESTS && got.size < (extent ?? 0); k++) {
+        for (let p = 1; p <= span && got.size < (extent ?? 0); p++) take((await env.get(c, a, p)).results);
+      }
+    } catch (e) {
+      halted = e;
+    }
+    const whole: number | null = extent;
+    // what was listed is classified and filled even when the listing was cut
+    const complete = !halted && whole !== null && got.size >= whole;
+    const stored = new Map((await env.storeRows(c, a, b)).map((x) => [x.uuid, x.dt]));
+    const candidates: LdaFiling[] = [];
+    for (const f of got.values()) {
+      listedAll.add(f.filing_uuid);
+      const dt = stored.get(f.filing_uuid);
+      if (dt === undefined) candidates.push(f);
+      else if (ldaSec(dt) !== ldaSec(f.dt_posted)) r.moved.push({ uuid: f.filing_uuid, apiDt: f.dt_posted, storedAs: `${r.combo} ${dt}` });
+    }
+    const elsewhere = candidates.length ? await env.storedAnywhere(candidates.map((f) => f.filing_uuid)) : new Map<string, { combo: string; dt: string }>();
+    const missing: LdaFiling[] = [];
+    const held: string[] = [];
+    for (const f of candidates) {
+      const s = elsewhere.get(f.filing_uuid);
+      if (s) r.moved.push({ uuid: f.filing_uuid, apiDt: f.dt_posted, storedAs: `${s.combo} ${s.dt}` });
+      else if (f.dt_posted > frontierDt) held.push(f.filing_uuid);
+      else missing.push(f);
+    }
+    if (missing.length) {
+      await env.insert(c, missing);
+      r.inserted.push(...missing.map((f) => f.filing_uuid));
+    }
+    if (complete) for (const u of stored.keys()) if (!got.has(u)) storeOnlyRaw.push(u);
+    if (halted) throw halted;
+    if (!complete) {
+      r.unresolved.push({
+        a: ldaGapIso(a), b: ldaGapIso(b), api, store: stored.size,
+        why: whole === null ? `the window runs past ${pages} pages: its count of ${api} read low` : `listed ${got.size} of the ${whole} it holds after ${LDA_GAP_REREQUESTS} re-requests`,
+      });
+    }
+    if (held.length) {
+      // only where dt_posted's offset changes (the November fall-back hour) can a filing before F + 1 s sort after the
+      // stored MAX(dt_posted), the string the frontier is read from; it waits until the frontier moves on
+      r.held.push(...held);
+      r.unresolved.push({ a: ldaGapIso(a), b: ldaGapIso(b), api, store: stored.size, why: `${held.length} held: dt_posted sorts after the stored MAX(dt_posted)` });
+    }
+  };
+
+  const visit = async (a: number, b: number, ca: LdaGapPage, cb: LdaGapPage): Promise<void> => {
+    const api = ca.count - cb.count;
+    const st = await env.storeCount(c, a, b);
+    if (api !== st) {
+      if (api <= LDA_GAP_PAGE || b - a <= 1) await list(a, b, api, ca);
+      else {
+        const median = st >= 2 ? await env.storeNth(c, a, b, st >> 1) : null;
+        const m = ldaGapSplit(a, b, median);
+        const cm = await count(m);
+        await visit(m, b, cm, cb);
+        await visit(a, m, ca, cm);
+      }
+    }
+    low = a;
+  };
+
+  let cut: string | null = null;
+  try {
+    r.store = await env.storeCount(c, first, last);
+    let upper = await count(last);
+    for (let k = bounds.length - 2; k >= 0; k--) {
+      const lower = await count(bounds[k]!);
+      await visit(bounds[k]!, bounds[k + 1]!, lower, upper);
+      upper = lower;
+    }
+  } catch (e) {
+    cut = e instanceof LdaGapStop ? e.why : `error: ${(e as Error).message}`;
+    // the unfinished part of the pass, from its start to where the finished part begins
+    if (low > first) r.unresolved.push({ a: ldaGapIso(first), b: ldaGapIso(low), api: null, store: null, why: `unfinished: ${cut}` });
+  } finally {
+    const c0 = counted.get(first);
+    const cn = counted.get(last);
+    r.api = c0 && cn ? c0.count - cn.count : null;
+    // a stored uuid the API lists at another second of the combo is a dt mismatch (in `moved`), not store-only
+    r.storeOnly = storeOnlyRaw.filter((u) => !listedAll.has(u));
+    r.cut = cut;
+    r.gets = env.gets() - getsAt;
+  }
+  return cut;
+}
+
+// The lister: the daily windows, then the whole passes that are due (or all of them), until a pass is cut. An error
+// (the store failing past its retries) stops it like a cut, keeping what was read and written so far.
+export async function ldaGapLister(
+  env: LdaGapEnv,
+  plan: LdaGapPlan,
+): Promise<{ daily: LdaGapRead[]; whole: LdaGapRead[]; wholeDue: string[] | null; error?: string }> {
+  const daily: LdaGapRead[] = [];
+  const whole: LdaGapRead[] = [];
+  let stopped: string | null = null;
+  let error: string | undefined;
+  const halt = (why: string | null) => {
+    if (why && !stopped) stopped = why;
+    if (why?.startsWith("error: ") && error === undefined) error = why.slice(7);
+  };
+  const whyOf = (e: unknown) => (e instanceof LdaGapStop ? e.why : `error: ${(e as Error).message}`);
+  for (const c of plan.daily) {
+    const r = newGapRead(c);
+    if (stopped) {
+      r.skipped = "not reached";
+      r.cut = stopped;
+    } else {
+      try {
+        const fr = await env.frontier(c);
+        const w = fr ? ldaGapDailyWindow(plan.tickStartMs, ldaSec(fr.maxDt)) : null;
+        if (!fr || !w) r.skipped = fr ? "the frontier is before the window" : "nothing stored";
+        else halt(await ldaGapPass(env, c, [w.a, w.b], fr.maxDt, r));
+      } catch (e) {
+        r.cut = whyOf(e);
+        halt(r.cut);
+      }
+    }
+    daily.push(r);
+    plan.onRead?.("daily", r);
+  }
+  const byKey = new Map(plan.combos.map((c) => [ldaGapKey(c), c]));
+  let order: string[] | null = null;
+  if (!stopped) {
+    try {
+      order = plan.whole === "all" ? [...byKey.keys()] : ldaGapWholeDue([...byKey.keys()], await env.stamps(), plan.tickStartMs);
+    } catch (e) {
+      halt(whyOf(e));
+    }
+  }
+  for (const k of order ?? []) {
+    if (stopped) break;
+    const c = byKey.get(k)!;
+    const r = newGapRead(c);
+    r.keyWritten = false;
+    try {
+      const fr = await env.frontier(c);
+      if (!fr) r.skipped = "nothing stored";
+      else {
+        halt(await ldaGapPass(env, c, ldaGapWholeBounds(ldaSec(fr.minDt), ldaSec(fr.maxDt)), fr.maxDt, r));
+        if (!r.cut && r.unresolved.length === 0 && !plan.dry) {
+          await env.stamp(c, new Date().toISOString());
+          r.keyWritten = true;
+        }
+      }
+    } catch (e) {
+      r.cut = whyOf(e);
+      halt(r.cut);
+    }
+    whole.push(r);
+    plan.onRead?.("whole", r);
+  }
+  return { daily, whole, wholeDue: order === null ? null : order.map((k) => ldaGapComboName(byKey.get(k)!)), ...(error === undefined ? {} : { error }) };
+}
+
+// The windows' store side, by julianday as storedSince compares; the string bounds a day out each way only narrow
+// the index range (dt_posted carries an Eastern offset, so its date is never after the instant's UTC date, nor more
+// than a day before it).
+const GAP_WINDOW_SQL = `filing_year = ? AND filing_type = ? AND dt_posted >= ? AND dt_posted < ?
+  AND julianday(dt_posted) >= julianday(?) AND julianday(dt_posted) < julianday(?)`;
+const gapWindowArgs = (c: LdaGapCombo, a: number, b: number) => [
+  c.year,
+  c.type,
+  new Date(a * 1000 - DAY_MS).toISOString().slice(0, 10),
+  new Date(b * 1000 + DAY_MS).toISOString().slice(0, 10),
+  ldaGapIso(a),
+  ldaGapIso(b),
+];
+
+// The lister's env on the store and lda.gov: GETs paced by pageDelayMs, through fetchPage's 429 handling, stopped at
+// the deadline, at maxGets, or (the CLI) in the quiet window; writes through `write`, or recorded in a dry run.
+function ldaGapStoreEnv(o: {
+  db: Db;
+  deadlineMs?: number;
+  maxGets?: number;
+  pageDelayMs: number;
+  quiet: boolean;
+  fetchOpts: FetchOpts;
+  write: (c: LdaGapCombo, filings: LdaFiling[]) => Promise<void>;
+}): LdaGapEnv & { capHit: () => boolean; deadlineHit: () => boolean } {
+  let gets = 0;
+  let capHit = false;
+  let deadlineHit = false;
+  const { db } = o;
+  // a planning read (a frontier, a count, a median, the keys) only leads to more GETs, so none starts past the deadline
+  const plan = () => {
+    if (o.deadlineMs !== undefined && Date.now() >= o.deadlineMs) {
+      deadlineHit = true;
+      throw new LdaGapStop("deadline");
+    }
+  };
+  const READS = 2;
+  const WRITES = 3;
+  return {
+    capHit: () => capHit,
+    deadlineHit: () => deadlineHit,
+    gets: () => gets,
+    async get(c, sec, page) {
+      if (o.maxGets !== undefined && gets >= o.maxGets) {
+        capHit = true;
+        throw new LdaGapStop("GET cap");
+      }
+      await sleep(o.pageDelayMs);
+      if (o.deadlineMs !== undefined && Date.now() >= o.deadlineMs) {
+        deadlineHit = true;
+        throw new LdaGapStop("deadline");
+      }
+      if (o.quiet && ldaGapQuietWindow(Date.now())) throw new LdaGapStop("quiet window (12:50 to 1:15 AM MST)");
+      const params = new URLSearchParams({
+        filing_year: String(c.year),
+        filing_type: c.type,
+        ordering: "dt_posted",
+        page_size: String(LDA_GAP_PAGE),
+        filing_dt_posted_after: ldaGapIso(sec),
+      });
+      if (page > 1) params.set("page", String(page));
+      gets++;
+      let p: Page | null;
+      try {
+        p = await fetchPage(`${BASE}/filings/?${params.toString()}`, o.fetchOpts);
+      } catch (e) {
+        throw new LdaGapStop(`fetch error: ${(e as Error).message}`);
+      }
+      if (p === null) {
+        deadlineHit = true;
+        throw new LdaGapStop("deadline");
+      }
+      return { count: p.count, results: p.results };
+    },
+    async storeCount(c, a, b) {
+      plan();
+      const rs = await dbRetry("gaps.count", () =>
+        db.execute({ sql: `SELECT COUNT(*) AS n FROM lda_filings WHERE ${GAP_WINDOW_SQL}`, args: gapWindowArgs(c, a, b) }),
+      READS);
+      return Number(rs.rows[0]?.n ?? 0);
+    },
+    async storeNth(c, a, b, k) {
+      plan();
+      const rs = await dbRetry("gaps.median", () =>
+        db.execute({
+          sql: `SELECT CAST(round((julianday(dt_posted) - 2440587.5) * 86400.0) AS INTEGER) AS ep FROM lda_filings
+                 WHERE ${GAP_WINDOW_SQL} ORDER BY julianday(dt_posted) LIMIT 1 OFFSET ?`,
+          args: [...gapWindowArgs(c, a, b), k],
+        }),
+      READS);
+      const v = rs.rows[0]?.ep;
+      return v === undefined || v === null ? null : Number(v);
+    },
+    async storeRows(c, a, b) {
+      const rs = await dbRetry("gaps.rows", () =>
+        db.execute({ sql: `SELECT filing_uuid, dt_posted FROM lda_filings WHERE ${GAP_WINDOW_SQL}`, args: gapWindowArgs(c, a, b) }),
+      READS);
+      return rs.rows.map((x) => ({ uuid: String(x.filing_uuid), dt: String(x.dt_posted) }));
+    },
+    async storedAnywhere(uuids) {
+      const m = new Map<string, { combo: string; dt: string }>();
+      for (let i = 0; i < uuids.length; i += 200) {
+        const chunk = uuids.slice(i, i + 200);
+        const rs = await dbRetry("gaps.where", () =>
+          db.execute({
+            sql: `SELECT filing_uuid, filing_year, filing_type, dt_posted FROM lda_filings WHERE filing_uuid IN (${chunk.map(() => "?").join(",")})`,
+            args: chunk,
+          }),
+        READS);
+        for (const x of rs.rows) m.set(String(x.filing_uuid), { combo: `${x.filing_year} ${x.filing_type}`, dt: String(x.dt_posted) });
+      }
+      return m;
+    },
+    async frontier(c) {
+      plan();
+      const rs = await dbRetry("gaps.frontier", () =>
+        db.execute({
+          sql: "SELECT MAX(dt_posted) AS mx, MIN(dt_posted) AS mn FROM lda_filings WHERE filing_year = ? AND filing_type = ?",
+          args: [c.year, c.type],
+        }),
+      READS);
+      const row = rs.rows[0];
+      return row?.mx == null || row?.mn == null ? null : { maxDt: String(row.mx), minDt: String(row.mn) };
+    },
+    insert: (c, filings) => o.write(c, filings),
+    async stamps() {
+      plan();
+      const rs = await dbRetry("gaps.stamps", () =>
+        db.execute({
+          sql: "SELECT key, value FROM sync_state WHERE substr(key, 1, ?) = ?",
+          args: [LDA_GAP_KEY_PREFIX.length, LDA_GAP_KEY_PREFIX],
+        }),
+      READS);
+      return new Map(rs.rows.map((x) => [String(x.key), String(x.value)]));
+    },
+    async stamp(c, at) {
+      await dbRetry("gaps.stamp", () =>
+        db.execute({
+          sql: `INSERT INTO sync_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          args: [ldaGapKey(c), at, at],
+        }),
+      WRITES);
+    },
+  };
+}
+
+// Runs the lister on the store: from syncLda after the walk (deadline and cap set), or from the CLI's --gaps (neither,
+// one GET a second, the quiet window held). Writes go through buildFilingStatements in one batch per window.
+async function runGapLister(o: {
+  db: Db;
+  plan: LdaGapPlan;
+  deadlineMs?: number;
+  maxGets?: number;
+  pageDelayMs: number;
+  quiet: boolean;
+  ids: { validBillIds: Set<string>; tailValidBillIds: Set<string> | null; tailYear: number | null; congress: number };
+  ingestedAt: string;
+  ingestedUuids: string[];
+}): Promise<LdaGapsResult> {
+  let fetchErrors = 0;
+  let throttled429 = 0;
+  let activities = 0;
+  let billLinks = 0;
+  const wouldInsert: { combo: string; uuid: string; dt: string }[] = [];
+  const write = async (c: LdaGapCombo, filings: LdaFiling[]) => {
+    if (o.plan.dry) {
+      for (const f of filings) wouldInsert.push({ combo: ldaGapComboName(c), uuid: f.filing_uuid, dt: f.dt_posted });
+      return;
+    }
+    const isTail = o.ids.tailYear !== null && c.year === o.ids.tailYear;
+    const stmts: Stmt[] = [];
+    for (const f of filings) {
+      const b = buildFilingStatements(
+        f,
+        isTail && o.ids.tailValidBillIds ? o.ids.tailValidBillIds : o.ids.validBillIds,
+        o.ingestedAt,
+        isTail ? o.ids.congress - 1 : o.ids.congress,
+      );
+      stmts.push(...b.stmts);
+      activities += b.activities;
+      billLinks += b.billLinks;
+    }
+    await dbRetry("gaps.flush", () => o.db.batch(stmts, "write"), 3);
+    o.ingestedUuids.push(...filings.map((f) => f.filing_uuid));
+  };
+  const env = ldaGapStoreEnv({
+    db: o.db,
+    deadlineMs: o.deadlineMs,
+    maxGets: o.maxGets,
+    pageDelayMs: o.pageDelayMs,
+    quiet: o.quiet,
+    fetchOpts: { onError: () => fetchErrors++, onThrottle: () => throttled429++, deadlineMs: o.deadlineMs },
+    write,
+  });
+  const { error, ...read } = await ldaGapLister(env, o.plan);
+  if (error !== undefined) console.error(`[lda] gaps: the lister stopped on an error: ${error}`);
+  const all = [...read.daily, ...read.whole];
+  return {
+    dry: o.plan.dry,
+    ...read,
+    gets: env.gets(),
+    reserveMs: LDA_GAP_RESERVE_MS,
+    capHit: env.capHit(),
+    deadlineHit: env.deadlineHit(),
+    inserted: new Set(all.flatMap((r) => r.inserted)).size,
+    activities,
+    billLinks,
+    unresolved: all.reduce((n, r) => n + r.unresolved.length, 0),
+    storeOnly: [...new Set(all.flatMap((r) => r.storeOnly))],
+    fetchErrors,
+    throttled429,
+    ...(error === undefined ? {} : { error }),
+    ...(o.plan.dry ? { wouldInsert } : {}),
+  };
+}
+
 export interface SyncLdaOptions {
   // Kept for logging/labelling; resume behavior is identical either way (both
   // derive the frontier from the DB). `backfill` just means "no deadline".
@@ -541,12 +1165,16 @@ export async function syncLda(opts: SyncLdaOptions = {}): Promise<LdaSyncResult>
   let deadlineHit = false;
   let nextCooldownAt = cooldownEveryFilings; // next filings-count that triggers a rest
   const combos: string[] = [];
+  // HO 842: the walk stops LDA_GAP_RESERVE_MS before the tick's deadline, so the gap lister after it gets at least
+  // that long. Undefined with no deadline (the CLI), as before.
+  const walkDeadline = ldaWalkDeadline(deadlineMs);
+  const reached: LdaGapCombo[] = [];
   const fetchOpts: FetchOpts = {
     onError: () => fetchErrors++,
     onThrottle: () => throttled429++,
     // HO 580: inert in backfill (deadlineMs undefined). In cron mode, lets a
     // 429 whose retry-sleep would overrun the ceiling bail as a deadline pause.
-    deadlineMs,
+    deadlineMs: walkDeadline,
   };
 
   // Buffer statements across filings and flush in chunks — one Turso round-trip
@@ -571,6 +1199,7 @@ export async function syncLda(opts: SyncLdaOptions = {}): Promise<LdaSyncResult>
     for (const type of FILING_TYPES) {
       // Resume frontier for this combo, derived from the DB.
       const { count: dbCount, maxDt, atFrontier } = await comboState(db, year, type);
+      reached.push({ year, type });
       const skipMs = ms(maxDt); // the frontier; ldaAlreadyStored decides what's stored
       // HO 840: the server-side filter starts at the frontier's own instant less a
       // minute (ldaPostedAfter), to the second, so a busy boundary day isn't
@@ -596,7 +1225,7 @@ export async function syncLda(opts: SyncLdaOptions = {}): Promise<LdaSyncResult>
       let settled: string | null = null;
 
       while (url) {
-        if (deadlineMs && Date.now() >= deadlineMs) {
+        if (walkDeadline && Date.now() >= walkDeadline) {
           deadlineHit = true;
           await flush();
           break outer;
@@ -683,25 +1312,31 @@ export async function syncLda(opts: SyncLdaOptions = {}): Promise<LdaSyncResult>
   }
   await flush();
 
+  // HO 842: the gap lister, from wherever the walk stopped until the tick's deadline. Only a run with a deadline (the
+  // cron) runs it; the CLI's --gaps runs it alone (runLdaGaps). Its writes join ingestedUuids, so the check below
+  // covers them too.
+  let gaps: LdaGapsResult | undefined;
+  if (deadlineMs !== undefined) {
+    gaps = await runGapLister({
+      db,
+      plan: { tickStartMs: now.getTime(), combos: years.flatMap((year) => FILING_TYPES.map((type) => ({ year, type }))), daily: reached, whole: "due", dry: false },
+      deadlineMs,
+      maxGets: LDA_GAP_MAX_GETS,
+      pageDelayMs,
+      quiet: false,
+      ids: { validBillIds, tailValidBillIds, tailYear, congress },
+      ingestedAt,
+      ingestedUuids,
+    });
+    console.log(
+      `[lda] gaps: ${gaps.gets} GETs, ${gaps.inserted} inserted, ${gaps.unresolved} unresolved, store-only ${gaps.storeOnly.length}` +
+        `${gaps.capHit ? ", cap hit" : ""}${gaps.deadlineHit ? ", deadline hit" : ""}; whole due ${gaps.wholeDue?.length ?? "unread"}, read ${gaps.whole.length}`,
+    );
+  }
+
   // HO 598 completeness check — see LdaSyncResult.namesUnreachable. Bounded to the
   // uuids this run wrote, chunked so a big backfill cannot build a monster IN().
-  let namesUnreachable = 0;
-  for (let i = 0; i < ingestedUuids.length; i += 400) {
-    const chunk = ingestedUuids.slice(i, i + 400);
-    const ph = chunk.map(() => "?").join(",");
-    const rs = await dbRetry("names-completeness", () =>
-      db.execute({
-        sql: `SELECT COUNT(*) AS n FROM lda_filings f
-               WHERE f.filing_uuid IN (${ph})
-                 AND (NOT EXISTS (SELECT 1 FROM lda_names n
-                        WHERE n.kind='r' AND n.entity_id=f.registrant_id AND n.name=f.registrant_name)
-                   OR NOT EXISTS (SELECT 1 FROM lda_names n
-                        WHERE n.kind='c' AND n.entity_id=f.client_id AND n.name=f.client_name))`,
-        args: chunk,
-      }),
-    );
-    namesUnreachable += Number((rs.rows[0] as Record<string, unknown>)?.n ?? 0);
-  }
+  const namesUnreachable = await namesUnreachableFor(db, ingestedUuids);
   if (namesUnreachable > 0) {
     // Greppable prefix, the HO 595 `[participation] refresh-failed:` precedent —
     // a silent correctness gap needs a name a log search can find.
@@ -722,5 +1357,70 @@ export async function syncLda(opts: SyncLdaOptions = {}): Promise<LdaSyncResult>
     combos,
     namesUnreachable,
     ...(tail ? { tail } : {}),
+    ...(gaps ? { gaps } : {}),
   };
+}
+
+// HO 598's completeness check over the given uuids (see LdaSyncResult.namesUnreachable), chunked so a big run cannot
+// build a monster IN(). Lifted out of syncLda at HO 842 so the CLI's --gaps runs it on its own writes.
+async function namesUnreachableFor(db: Db, uuids: string[]): Promise<number> {
+  let n = 0;
+  for (let i = 0; i < uuids.length; i += 400) {
+    const chunk = uuids.slice(i, i + 400);
+    const ph = chunk.map(() => "?").join(",");
+    const rs = await dbRetry("names-completeness", () =>
+      db.execute({
+        sql: `SELECT COUNT(*) AS n FROM lda_filings f
+               WHERE f.filing_uuid IN (${ph})
+                 AND (NOT EXISTS (SELECT 1 FROM lda_names n
+                        WHERE n.kind='r' AND n.entity_id=f.registrant_id AND n.name=f.registrant_name)
+                   OR NOT EXISTS (SELECT 1 FROM lda_names n
+                        WHERE n.kind='c' AND n.entity_id=f.client_id AND n.name=f.client_name))`,
+        args: chunk,
+      }),
+    );
+    n += Number((rs.rows[0] as Record<string, unknown>)?.n ?? 0);
+  }
+  return n;
+}
+
+// HO 842: the CLI's --gaps, the lister alone: no forward walk, no deadline and no GET cap, every named combo's daily
+// window and then its whole pass with the weekly keys ignored (each written as its pass finishes), one GET a second
+// by default, and nothing sent in the daily tick's slot (ldaGapQuietWindow). The one-off fill is this, run by hand.
+// A dry run lists and classifies and writes nothing, the keys included.
+export async function runLdaGaps(opts: {
+  dry?: boolean;
+  // "2026:Q2" form; every combo of the current filing years when empty
+  combos?: string[];
+  pageDelayMs?: number;
+  onRead?: LdaGapPlan["onRead"];
+} = {}): Promise<LdaGapsResult & { namesUnreachable: number }> {
+  const dry = opts.dry ?? false;
+  const db = getDb();
+  const now = new Date();
+  const congress = getCurrentCongress(now);
+  const { years, tailYear } = lobbyingFilingYears(now);
+  const all = years.flatMap((year) => FILING_TYPES.map((type) => ({ year, type })));
+  let combos = all;
+  if (opts.combos && opts.combos.length) {
+    combos = opts.combos.map((s) => {
+      const c = all.find((x) => `${x.year}:${x.type}` === s);
+      if (!c) throw new Error(`--combo ${s} isn't one of ${all.map((x) => `${x.year}:${x.type}`).join(", ")}`);
+      return c;
+    });
+  }
+  // a dry run writes nothing, so it needs no bill ids
+  const validBillIds = dry ? new Set<string>() : await loadValidBillIds(db, congress);
+  const tailValidBillIds = dry || tailYear === null ? null : await loadValidBillIds(db, congress - 1);
+  const ingestedUuids: string[] = [];
+  const r = await runGapLister({
+    db,
+    plan: { tickStartMs: now.getTime(), combos, daily: combos, whole: "all", dry, onRead: opts.onRead },
+    pageDelayMs: opts.pageDelayMs ?? 1000,
+    quiet: true,
+    ids: { validBillIds, tailValidBillIds, tailYear, congress },
+    ingestedAt: now.toISOString(),
+    ingestedUuids,
+  });
+  return { ...r, namesUnreachable: dry ? 0 : await namesUnreachableFor(db, ingestedUuids) };
 }
