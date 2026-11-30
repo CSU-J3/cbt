@@ -98,5 +98,14 @@ jobs:
       - name: Rollover (120th)
         run: npm run check:rollover
 
+      # HO 842 — the lobbying sync's gap lister: its daily window from the
+      # tick, the halving, a single second listed across shifting pages, the
+      # weekly due rule, the walk's reserve, and no delete or frontier move.
+      # It runs the planner on in-memory stubs of lda.gov and the store (no
+      # network, no store, no secret), so it rides the secretless PR path. Each
+      # case also runs against the base and must fail there.
+      - name: Lobbying gap lister
+        run: npm run check:lda-gaps
+
       - name: Build
         run: npm run build
