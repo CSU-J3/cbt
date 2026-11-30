@@ -4205,3 +4205,30 @@ Reads 1 to 5 re-ran on Nov 3's build with the same result (`nov3/reads-change.js
   - SKILL's `sync:lda` line gains one sentence.
   - Reconcile 287 / 410 / 697 at open and at close.
 - **Also notes now run through HO 841.**
+
+**Also (HO 842): the lobbying sync gets a count-gated gap lister, daily over the trailing five days and weekly over each whole combo.** After the forward walk, inside the same tick, `ldaGapLister` (`lib/lda-sync.ts`) sets lda.gov's count of a window against the store's and lists only what comes up short. It inserts by uuid, deletes nothing and moves no frontier. On `842-review` from `1869c25`.
+
+- **HO 841's FF, taken:** `main` `6e18190..1869c25` at 1:41:07 PM MT Nov 29, no force; Production record `8151115703`; `ci.yml` `46307894315`; `e2e-prod` `46307963895`, 237 of 237, the smoke job 9m02s; `/api/health` 200, 18 routes.
+- **STEP 0 held, claims 1 to 7.** Two anchors sat one or two lines early and were re-derived. Prod has no `lda_gaps` key (the same read on `bills%` found 2). The Dec 1 re-read isn't taken yet, so the window stays 5 days.
+- **What was built:**
+  - the walk stops 60 s before the tick's deadline, and the lister has the rest, at most 80 GETs;
+  - daily, each combo the walk reached over [tick start − 5 days, F + 1 s); weekly, each whole combo by month, keyed `lda_gaps_whole:{year}:{type}`;
+  - a short window is halved at the store's median until it holds 25 or fewer, then listed; a second holding more than 25 is re-requested up to three times;
+  - the payload's `gaps` and four `chronicErr` parts; the CLI's `--gaps`, `--dry` and `--combo`; `scripts/lda-drop-removed.ts`; `check:lda-gaps` in `ci.yml`.
+- **The reviews changed the method in three places.** Four lenses with a skeptic per finding: 15 verified, 11 stood. A second pass on the rework: 3 more stood. All are fixed, and the code alone doesn't say why:
+  - each window's upper count is read before its lower, so a filing posted mid-read can only raise a count (costing GETs), never hide a gap; a split's lower half is the one exception;
+  - a listing is whole when its pages show where the window ends, not when it reaches the count: a count read low, or a tie reordered at a page break, had let a stored filing read as store-only;
+  - every unfinished window is reported unresolved, an error keeps the reads made so far, and a held filing blocks the key.
+- **The legs:**
+  - A: `check:lda-gaps` 6 of 6, each failing on the base.
+  - B: 432 store reads, 0 refused; 112 GETs to lda.gov, none in the tick's slot.
+  - C, stubbed: 25 of 25. The base reads 8 of 8 on its leaks: the 13-hour filing, the split pair, the 353-day filing, and a deadline week's 18, never stored.
+  - D, on prod: `--gaps --dry --combo 2026:Q2`, 111 GETs, would insert 138, the probe's 138 exactly (none stored since). The 404 filing still reads 404; the drop would delete 2 / 9 / 1 rows.
+  - E: the product diff names `lib/lda-sync.ts`, the route and `scripts/sync-lda.ts`; the rest is new files, the `package.json` script and the `ci.yml` step.
+- **Flags:**
+  - The weekly pass recurs on the 8th daily tick: its key is the instant the pass finished, read at the next tick's start.
+  - A listed filing whose `dt_posted` sorts after the stored `MAX(dt_posted)` (only in the fall-back hour) is held, not written.
+  - The lister runs only in a run with a deadline (the cron), so the CLI's plain runs are unchanged.
+  - `chronicErr` gains `lda gaps error`.
+- **Owed after the FF:** the deploy readings; the fill (`--gaps`, uncapped) with the 307 uuids as its control; the drop, if still 404; the per-combo GETs, and again seven days later; the first two ticks' `gaps`.
+- **Also notes now run through HO 842.**
