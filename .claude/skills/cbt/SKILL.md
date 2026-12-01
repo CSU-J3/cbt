@@ -1,6 +1,7 @@
 ---
 name: cbt
-description: Use this skill when working on CBT (Congress Bill Terminal), the personal Congress bill tracking dashboard. Triggers on any work touching the Congress.gov API sync pipeline, LLM bill summarization, the Next.js dashboard frontend, the Turso database schema, or Vercel Cron jobs for this project. Covers the stack (Next.js 16 App Router + TypeScript + Tailwind + Turso + Google GenAI SDK), the build order (sync script first, UI second), Congress.gov API quirks, and the summarization prompt conventions.
+description: "Implementation conventions for CBT (Congressional Terminal, repo CSU-J3/cbt). Wins ties with docs/method.md on implementation. About 1 MB: read it in slices by grep, never whole."
+disable-model-invocation: true
 ---
 
 # CBT — Congress Bill Terminal
