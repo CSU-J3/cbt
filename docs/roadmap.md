@@ -4232,3 +4232,24 @@ Reads 1 to 5 re-ran on Nov 3's build with the same result (`nov3/reads-change.js
   - `chronicErr` gains `lda gaps error`.
 - **Owed after the FF:** the deploy readings; the fill (`--gaps`, uncapped) with the 307 uuids as its control; the drop, if still 404; the per-combo GETs, and again seven days later; the first two ticks' `gaps`.
 - **Also notes now run through HO 842.**
+
+**Also (HO 843): `sync:members` flushes the `members` tag after it writes, so the Jan 3 roster reaches every member page within the hour.** `/api/revalidate` accepts `members`, its set moved to `lib/cache/revalidate-tags.ts`, and `flushTagRemote` (`lib/cache/flush-remote.ts`) posts it from the write phase's `finally`. On `843-review` from `8ffd316`.
+
+- `cbca0cf` (HO 842's close docs, Nov 30, Production `8183925812`), `9f8dfae` (the cbt skill guard, Nov 30, Production `8184219997`) and `8ffd316` (C7's close, Dec 3, Production `8272971888`, `e2e-prod` `47235968873` 237 of 237, `/api/health` 200) landed since HO 842's block.
+- STEP 0 held on all 11 claims. Prod's route answered `?tag=members` 400 with its 14 tags at 11:27 AM MST Dec 4, the one request this HO makes to it. 15 readers carry `members`, six alone. 29 read the table without the tag, and three methods agree on them. Three of those sit on `member-ideology` alone, which nothing flushes, and get OPEN LOOPS lines dated before Jan 3.
+- The route imports the set with its comments moved verbatim and `members` last. Its auth, default tag, 400 and `expireTag` are unchanged.
+- With both values set, `flushTagRemote(tag, { env, fetchImpl, log })` sends one POST with the Bearer header. With either unset it prints the flush to make by hand, and a POST that throws gets a warning, never a throw.
+- `sync:members` counts its writes (each upsert, plus the leftover UPDATE's `rowsAffected`) and flushes in the `finally` for any count above 0. A floored run writes and flushes nothing, a run cut after its first write still flushes, and the exit code is the run's own. The flush's line is summary item 5.
+- Three review lenses with two skeptics a finding found 9, and 3 stood. Their fixes changed two things the code alone doesn't explain:
+  - the warning names the error and its cause's code, never its message, because a secret holding a CR, LF or NUL puts `Bearer <secret>` in fetch's message (`leak-probe-843.ts`, with the draft's catch as its control);
+  - the flush's line prints before the error once the count after the writes throws, since the summary never prints.
+- Leg A, `check:rollover`, reads 13 of 13, and case 13's old code fails 3 of 5.
+- Leg B ran local builds with a dummy secret. The tip answers `members` 200, `nope` 400 with 15 tags and a missing Bearer 401, and `8ffd316` answers `members` 400.
+- Leg C ran on local stores. The floored run (1,000 serving) aborts at 0.56x with the copy unchanged and no request. The full run ends at 557 rows and 539 serving with one `POST ?tag=members`, and a planted non-roster row read 0 at its instant. It spent 568 Congress.gov GETs, and the guard logged nothing toward prod, its control firing.
+- Leg D found the product diff naming the route, the script and the two new modules, and the test diff naming `check-rollover.ts`.
+- Leg C's second store held one planted row where the handoff says a fresh store, so the leftover UPDATE had a row to set. The script logs nothing at the UPDATE itself.
+- Case 13 reads the set and never the route, so Leg B carries the route. Check 3's tag needs no escaping, and check 4's env is only the empty one.
+- `scripts/diagnostic/home-cold-plan-835-attribute.mjs` reads the route's `ALLOWED_TAGS`, which moved, so a rerun would list no tags. It's left alone (guard 4).
+- `getMostCompetitiveRaces` reads `members` under `race-ratings`, which no cron has flushed since HO 834. A route does, so claim 10's rule doesn't flag it.
+- The FF go owes the deploy readings, prod's route answering `?tag=members` 200, and `/members/H001103` answering 200.
+- **Also notes now run through HO 843.**
