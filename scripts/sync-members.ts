@@ -31,6 +31,7 @@
 //
 // Manual: `npm run sync:members`. ~90s. Re-run after any special election or
 // redraw; quarterly at minimum otherwise.
+// HO 843: a run that writes flushes the `members` cache tag (flushTagRemote, lib/cache/flush-remote.ts) from a `finally`.
 import "dotenv/config";
 import yaml from "js-yaml";
 import specialElectionsData from "../data/senate-special-elections.json";
@@ -45,6 +46,7 @@ import {
   senateTermStart,
   senateYearsFromClass,
 } from "../lib/derive-term";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { assertRosterFloors } from "../lib/roster-floor";
 import { stateAbbr } from "../lib/states";
 
@@ -362,110 +364,140 @@ async function main() {
   const markedInactive: string[] = [];
   const failures: string[] = [];
 
-  for (const bioguideId of rosterIds) {
-    const isCurrent = currentIds.has(bioguideId) ? 1 : 0;
-    try {
-      const member = await fetchMember(bioguideId, apiKey);
-      const terms = member.terms ?? [];
-      const currentTerm = pickCurrentTerm(terms);
-      const chamber = deriveChamber(currentTerm);
-      const senateClass =
-        chamber === "senate"
-          ? (senateClasses.get(bioguideId) ?? null)
-          : null;
-      const stateName = currentTerm?.stateName ?? member.state ?? null;
-      const state = stateAbbr(stateName) ?? currentTerm?.stateCode ?? null;
-      const { endYear: currentTermEndYear, nextElection: nextElectionYear } =
-        deriveTermYears(chamber, terms, currentTerm?.startYear, {
-          senateClass,
-          special: specials.get(bioguideId),
-          now,
-          state,
-        });
-      const fallbackName =
-        [member.firstName, member.lastName].filter(Boolean).join(" ") ||
-        bioguideId;
-      const name = member.directOrderName ?? fallbackName;
-      const birthYear =
-        typeof member.birthYear === "number"
-          ? member.birthYear
-          : member.birthYear
-            ? parseInt(member.birthYear, 10) || null
+  // HO 843: the write phase, from the first upsert through the leftover
+  // UPDATE, counts its writes (each upsert that ran, plus the UPDATE's
+  // rowsAffected), and its `finally` flushes `members` for any run that wrote,
+  // a run cut by a thrown error included. A run the floors stop never gets
+  // here, so it writes and flushes nothing, and the exit code is the run's own.
+  // A finished write phase's flush line waits for the summary (item 5), or
+  // prints before the error when the count after it throws; a cut write
+  // phase's prints at once, since its summary never does.
+  let writes = 0;
+  let leftoverInactivated = 0;
+  let writePhaseDone = false;
+  const flushLines: string[] = [];
+  try {
+    for (const bioguideId of rosterIds) {
+      const isCurrent = currentIds.has(bioguideId) ? 1 : 0;
+      try {
+        const member = await fetchMember(bioguideId, apiKey);
+        const terms = member.terms ?? [];
+        const currentTerm = pickCurrentTerm(terms);
+        const chamber = deriveChamber(currentTerm);
+        const senateClass =
+          chamber === "senate"
+            ? (senateClasses.get(bioguideId) ?? null)
             : null;
-      const partyRaw = pickCurrentParty(member.partyHistory);
+        const stateName = currentTerm?.stateName ?? member.state ?? null;
+        const state = stateAbbr(stateName) ?? currentTerm?.stateCode ?? null;
+        const { endYear: currentTermEndYear, nextElection: nextElectionYear } =
+          deriveTermYears(chamber, terms, currentTerm?.startYear, {
+            senateClass,
+            special: specials.get(bioguideId),
+            now,
+            state,
+          });
+        const fallbackName =
+          [member.firstName, member.lastName].filter(Boolean).join(" ") ||
+          bioguideId;
+        const name = member.directOrderName ?? fallbackName;
+        const birthYear =
+          typeof member.birthYear === "number"
+            ? member.birthYear
+            : member.birthYear
+              ? parseInt(member.birthYear, 10) || null
+              : null;
+        const partyRaw = pickCurrentParty(member.partyHistory);
 
-      await db.execute({
-        sql: `INSERT INTO members (
-                bioguide_id, name, first_name, last_name, party, state, state_name,
-                district, chamber, birth_year, depiction_url,
-                current_term_end_year, next_election_year, senate_class, terms_json,
-                raw_json, is_current, fetched_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(bioguide_id) DO UPDATE SET
-                name = excluded.name,
-                first_name = excluded.first_name,
-                last_name = excluded.last_name,
-                party = excluded.party,
-                state = excluded.state,
-                state_name = excluded.state_name,
-                district = excluded.district,
-                chamber = excluded.chamber,
-                birth_year = excluded.birth_year,
-                depiction_url = excluded.depiction_url,
-                current_term_end_year = excluded.current_term_end_year,
-                next_election_year = excluded.next_election_year,
-                senate_class = excluded.senate_class,
-                terms_json = excluded.terms_json,
-                raw_json = excluded.raw_json,
-                is_current = excluded.is_current,
-                fetched_at = excluded.fetched_at`,
-        args: [
-          bioguideId,
-          name,
-          member.firstName ?? null,
-          member.lastName ?? null,
-          normalizeParty(partyRaw),
-          state,
-          stateName,
-          currentTerm?.district ?? null,
-          chamber,
-          birthYear,
-          member.depiction?.imageUrl ?? null,
-          currentTermEndYear,
-          nextElectionYear,
-          senateClass,
-          JSON.stringify(terms),
-          JSON.stringify(member),
-          isCurrent,
-          new Date().toISOString(),
-        ],
-      });
-      fetched++;
-      if (!beforeIds.has(bioguideId)) newlyAdded.push(`${bioguideId} ${name}`);
-      if (isCurrent === 0) markedInactive.push(`${bioguideId} ${name}`);
-    } catch (err) {
-      failed++;
-      const msg = err instanceof Error ? err.message : String(err);
-      failures.push(`${bioguideId}: ${msg.slice(0, 120)}`);
-      console.warn(`${bioguideId}: failed — ${msg.slice(0, 120)}`);
+        await db.execute({
+          sql: `INSERT INTO members (
+                  bioguide_id, name, first_name, last_name, party, state, state_name,
+                  district, chamber, birth_year, depiction_url,
+                  current_term_end_year, next_election_year, senate_class, terms_json,
+                  raw_json, is_current, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bioguide_id) DO UPDATE SET
+                  name = excluded.name,
+                  first_name = excluded.first_name,
+                  last_name = excluded.last_name,
+                  party = excluded.party,
+                  state = excluded.state,
+                  state_name = excluded.state_name,
+                  district = excluded.district,
+                  chamber = excluded.chamber,
+                  birth_year = excluded.birth_year,
+                  depiction_url = excluded.depiction_url,
+                  current_term_end_year = excluded.current_term_end_year,
+                  next_election_year = excluded.next_election_year,
+                  senate_class = excluded.senate_class,
+                  terms_json = excluded.terms_json,
+                  raw_json = excluded.raw_json,
+                  is_current = excluded.is_current,
+                  fetched_at = excluded.fetched_at`,
+          args: [
+            bioguideId,
+            name,
+            member.firstName ?? null,
+            member.lastName ?? null,
+            normalizeParty(partyRaw),
+            state,
+            stateName,
+            currentTerm?.district ?? null,
+            chamber,
+            birthYear,
+            member.depiction?.imageUrl ?? null,
+            currentTermEndYear,
+            nextElectionYear,
+            senateClass,
+            JSON.stringify(terms),
+            JSON.stringify(member),
+            isCurrent,
+            new Date().toISOString(),
+          ],
+        });
+        writes++;
+        fetched++;
+        if (!beforeIds.has(bioguideId)) newlyAdded.push(`${bioguideId} ${name}`);
+        if (isCurrent === 0) markedInactive.push(`${bioguideId} ${name}`);
+      } catch (err) {
+        failed++;
+        const msg = err instanceof Error ? err.message : String(err);
+        failures.push(`${bioguideId}: ${msg.slice(0, 120)}`);
+        console.warn(`${bioguideId}: failed — ${msg.slice(0, 120)}`);
+      }
+
+      await sleep(DELAY_MS);
     }
 
-    await sleep(DELAY_MS);
+    // Any pre-existing row whose bioguide is not in the fetched roster at all
+    // (stale carryover from the old bill-sponsor seeding) is also non-current.
+    const rosterList = [...rosterIds];
+    const placeholders = rosterList.map(() => "?").join(", ");
+    const leftover = await db.execute({
+      sql: `UPDATE members SET is_current = 0
+              WHERE bioguide_id NOT IN (${placeholders})`,
+      args: rosterList,
+    });
+    leftoverInactivated = Number(leftover.rowsAffected ?? 0);
+    writes += leftoverInactivated;
+    writePhaseDone = true;
+  } finally {
+    if (writes > 0) {
+      await flushTagRemote("members", {
+        log: writePhaseDone ? (line) => flushLines.push(line) : console.log,
+      });
+    }
   }
 
-  // Any pre-existing row whose bioguide is not in the fetched roster at all
-  // (stale carryover from the old bill-sponsor seeding) is also non-current.
-  const rosterList = [...rosterIds];
-  const placeholders = rosterList.map(() => "?").join(", ");
-  const leftover = await db.execute({
-    sql: `UPDATE members SET is_current = 0
-            WHERE bioguide_id NOT IN (${placeholders})`,
-    args: rosterList,
-  });
-  const leftoverInactivated = Number(leftover.rowsAffected ?? 0);
-
-  const afterRes = await db.execute("SELECT COUNT(*) AS n FROM members");
-  const afterCount = Number(afterRes.rows[0]!.n);
+  let afterCount: number;
+  try {
+    const afterRes = await db.execute("SELECT COUNT(*) AS n FROM members");
+    afterCount = Number(afterRes.rows[0]!.n);
+  } catch (err) {
+    // The summary won't print, so the flush's line goes out here (HO 843).
+    for (const line of flushLines) console.log(line);
+    throw err;
+  }
 
   console.log("\n=== Members refresh — HO 94 ===");
   console.log(`1. Row count: ${beforeIds.size} before → ${afterCount} after`);
@@ -489,6 +521,11 @@ async function main() {
   if (failures.length > 0) {
     for (const f of failures) console.log(`     ${f}`);
   }
+  console.log(
+    writes > 0
+      ? `5. ${flushLines.join("; ")}`
+      : "5. No write, so no flush of `members`",
+  );
 }
 
 main().catch((err) => {
