@@ -372,3 +372,38 @@ Read about 5:50 to 6:40 PM MST Nov 25 (00:50 to 01:40 UTC Nov 26): 91 queries wi
   - The built pool and band deep-equal and byte-equal the base's (`9b457fa`, run from a worktree of it) for `(2026, 30)`, `(2026, 12)` and all 12 band members' cards. Two base runs, before and after the tip's, equal each other.
   - `/`, `/electoral` and `/welcome` render the same HTML on the base's build and the tip's, after a normalization that two loads of one build read equal under.
   - The bills tiebreak moves nothing on `/members` either. It breaks a tie in the order ties came out in before HO 836, so no current member's bills move against the reader at `9b457fa`, by default or with ceremonial bills shown. `rowid ASC` alone, the first build, would have moved 25 and 60 of 538 (HO 836's review).
+
+## C7, the week after HO 836's build
+
+*Added Dec 3, 2026, for C7's reading; the plan above stays as written.* C.2 was re-taken with its definitions unchanged over the seven days after HO 836's FF, 3:23:05 PM MST Nov 26 to 3:23:05 PM MST Dec 3, through the Vercel MCP from 3:24 to 4:13 PM MST Dec 3. A render is an invocation of `/` with `route` `/` that returned 200, counted with `function_invocation.count` and `http_status eq '200'`; C.2 took status from `request.count`, and the two agree on 200s in every hour. Every render count is scoped to Production (`environment eq 'production'`), as all 91 rows of C.2's query table were (`835-artifacts/c-835-mcp.md`). Only the Preview reads below drop the scope.
+
+**The match, before any figure was read off the slots.** One hourly read from 3:00 PM Nov 26 to 4:00 PM Dec 3 totals 1,440 renders, and the parts of its two edge hours outside the window hold none. The 591 ten-second slots holding a render, drilled by MST day from hour to minute to 10 s with each level summed against the one above, also sum to 1,440.
+
+| | C.2, Nov 18 to 25 (7¼ d) | C7, Nov 26 to Dec 3 (7 d) |
+|---|---|---|
+| document loads / renders | 1,867 / about 1,795 | 1,512 / 1,440 |
+| renders in smoke windows / outside them | about 1,750 / 46 to 48 | 1,426 in 18 windows / 14 |
+| Production deploys, and those with no slot over 2 s within 15 min of ready | 13, 9 | 11, 8 |
+| slots over 2 s: deploy / idle / other | 25: 4 / 19 / 2 | 13: 3 / 9 / 1 |
+| slots over 2 s in crawls / outside | 9 / 16 (idle 14, other 2) | 7 / 6 (all idle) |
+| outside crawls: median / max wait | 2,940 / 9,472 ms | 2,776.5 / 3,326 ms |
+| outside crawls: slots a day | 2.2 | 0.86 |
+| outside crawls: renders over 2 s | 17 of 46 to 48 | 6 of 14 |
+
+The six slots outside crawls, all idle, with the time since the last render of `/` and since the last crawl (MST):
+- Nov 28 1:28:40 PM, 2,763 ms: 17 h 1 m and 17 h 13 m.
+- Nov 29 6:47:50 AM, 2,790 ms: 11 h 0 m and 15 h 37 m.
+- Nov 30 6:40:00 AM, 3,326 ms: 15 h 29 m and 15 h 29 m.
+- Dec 1 12:47:50 PM, 3,256 ms, beside a 651 ms render in the same slot: 14 h 6 m and 14 h 5 m.
+- Dec 2 4:35:20 PM, 2,086 ms: 10 h 30 m and 10 h 30 m.
+- Dec 3 12:10:00 PM, 2,106 ms: 1 h 57 m and 1 h 57 m.
+
+Each came at least 16 h 58 m after its deploy's ready time. Three other idle first loads outside crawls stayed under 2 s: Nov 28 7:47:30 PM (1,971 ms, 4 h 36 m after the last render), Nov 29 1:26:00 PM (1,454 ms, 1 h 13 m) and Nov 30 1:46:20 PM (1,413 ms, 7 h 6 m). In crawls, each of the 7 slots over 2 s is its crawl's first render slot: 3 deploy (each also idle), 3 idle, and 1 other (Nov 26 4:32:00 PM, the scheduled crawl's first loads, 59 minutes after the deploy crawl's last).
+
+16 of the 18 smoke windows read 79 renders each. `e2e-prod` `46559992079` (deploy, `9f8dfae`, Nov 30) reads 80 and `47157940964` (scheduled, Dec 3) reads 82. Neither run retried a test. `47157940964`'s 3 extras came while no test that loads `/` was running, and `46559992079`'s 1 while three home tests were. Both are probably loads from outside the crawl inside its window, an inference, since the metrics have no user-agent dimension. C.2's rule counts them in, and none passes 2 s.
+
+Preview deployments rendered `/` 2,148 times in the window, all in `narrow-preview` jobs' windows (6 in slots straddling a job's end), and the scope leaves them out. Unscoped, their 3 first-load slots over 2 s (maxima 2,055, 2,219 and 2,971 ms) read as idle slots outside crawls.
+
+The read still can't separate waiting on stale entries from a cold function instance or a fresh server's first request, since a render's duration includes any cold start. Nor can it say who loads `/`, since the metrics have no user-agent dimension.
+
+Corey ruled at 4:41 PM MST Dec 3: "Close it." C7 closes with no keep-warm render, so an idle `/`'s first load keeps waiting as it did that week, 2.1 to 3.3 s for 6 of the 9. C11 stays moot: the band ends 86 ms after the page's other reads (HO 836's build, above). The reading's files are listed at the end of `836-artifacts/paste-c7-836.md`.

@@ -314,3 +314,19 @@ A re-listed window is dropped whole. The overlap only ever mattered for the fron
 - **Below the look-back, only a count against the source's** (HO 840's close, HO 841's windows) shows what arrived later still.
 - **Offset paging over a non-unique order isn't a stable walk.** Where filings share a second, a page break between them can drop one, in any version of the sync.
 - **Answered at HO 842:** a count-gated gap lister runs after the walk in each tick (`ldaGapLister`, `lib/lda-sync.ts`): daily over [tick start − 5 days, F + 1 s) for each combo the walk reached, weekly over each whole combo, inserting by uuid, deleting nothing and moving no frontier. Its trailing window is measured from the tick, not from the frontier. A filing buried at a walk shows up its lag later and the next tick runs within a day, so the window has to reach the lag plus a day back from the tick; one measured from the frontier misses the filing whenever the frontier moves on in between.
+
+## The Vercel MCP's observability query keeps the first and last 50 rows of a longer array (HO 836's C7 read, Dec 2026)
+
+HO 834's B1 read on Nov 25, grouped by `request_path`, compared only the slots the cut result showed (`834-artifacts/b-834-mcp.md`). HO 836's FF paste on Nov 26 lost 10 rows, the five slots 3:28:00 to 3:28:40 PM MST for each of `/` and `/members`, whose values went unread (`836-artifacts/paste-836-ff.md`, its crawl reading and flag 5, which count them as 10 slots).
+
+**The shape, measured at C7's read (Dec 3):**
+- Any array over 100 rows comes back as its first 50 and last 50, with an `[N items omitted]` marker and `truncated: true`. A row is one bucket of one group, and buckets are zero-filled, so a day at 10 s, 8,640 buckets, loses all but 100, and a read grouped two ways is cut at half the span.
+- The `summary` covers the whole range while the array is cut.
+- A 10-s read over the week answers 413 `result_too_large`.
+- Reads at a minute or coarser snap their start down to the bucket and their end up: a 1-min read asked for 19:28:40 to 20:28:40Z served 19:28:00 to 20:29:00Z, and an hourly read asked from 22:28Z started at 22:00Z. So a window's exact total takes finer reads of its two edge hours.
+- A range with no match returns an empty array and an empty summary, which read as 0.
+
+**The rule C7 used:**
+- Slot reads hold 100 rows or fewer: 1,000 s at 10 s, divided by the group count when grouped.
+- The read drills hour → minute → 10 s, and each level is summed against the one above before anything is read off it.
+- A control read without the `/` filter (all Production invocations) tells an empty range from an un-ingested one.
