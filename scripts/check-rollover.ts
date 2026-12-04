@@ -56,6 +56,14 @@
 //  12. the amendments tail (lib/amendments-sync.ts, amendmentsTail):
 //      { 119, 2 } from 2027-01-03T00:00:00Z through 2027-01-09T23:59:59.999Z,
 //      null from 2027-01-10T00:00:00Z and before the switch.
+// HO 843 added:
+//  13. the members sync flushes `members` after it writes, and /api/revalidate
+//      accepts it: the route's set (lib/cache/revalidate-tags.ts) holds
+//      `members` and every tag it held before; flushTagRemote
+//      (lib/cache/flush-remote.ts) on a stub env and a stub fetch sends one
+//      POST to ?tag=members with the Bearer header, and none on an empty env;
+//      and scripts/sync-members.ts, read as text, calls it after its leftover
+//      UPDATE.
 //
 // THE CONTROLS (HO 838, guard 5: a clock-set case proves a boundary only if
 // the old code fails it). Each case is also run against the code it replaces,
@@ -70,13 +78,17 @@
 // 118th heading); and (HO 840) case 10 against 4a5c283's day-before date and
 // its `dtMs <= skipMs`, case 11 against no look-back (the tail kept only its
 // own frontier), and case 12 against no tail (the amendments sync listed the
-// current Congress only). The check is red unless every case
+// current Congress only); and (HO 843) case 13 against `8ffd316`'s tag list and
+// no flush. The check is red unless every case
 // holds on the code AND fails on its old counterpart, so a control that stops
 // firing turns CI red too.
 //
 //   npm run check:rollover
+import { readFileSync } from "node:fs";
 import { createClient } from "@libsql/client";
 import { amendmentsTail } from "../lib/amendments-sync";
+import { flushTagRemote, type FlushRemoteOptions } from "../lib/cache/flush-remote";
+import { REVALIDATE_TAGS } from "../lib/cache/revalidate-tags";
 import {
   billsTailLookBackDue,
   billsTailStart,
@@ -416,6 +428,71 @@ const oldAmendmentsTail = (_now: Date) => null;
     checks.push({ what: `the amendments tail at ${iso}`, want, got: amendmentsTail(at(iso)), old: oldAmendmentsTail(at(iso)) });
   }
   cases.push({ name: "12. the amendments sync keeps the previous Congress's tail for seven days", checks });
+}
+
+// ── The old code HO 843 replaced, from 8ffd316 ──────────────────────────────
+// app/api/revalidate/route.ts:21-59: the route's own set, 14 tags, no `members`.
+const OLD_REVALIDATE_TAGS: ReadonlySet<string> = new Set([
+  "bills", "reports", "races", "race-ratings", "news-breaking", "race-news", "member-news",
+  "member-trades", "member-fundraising", "lda", "votes", "meetings", "general-ballot", "palestine",
+]);
+// No flush: nothing posted a tag after `sync:members` wrote.
+const oldFlushTagRemote = async (_tag: string, _opts: FlushRemoteOptions) => {};
+// scripts/sync-members.ts:458-465, the end of the write phase. The file held no
+// flushTagRemote, and no flush of any kind, anywhere.
+const OLD_SYNC_MEMBERS_END = [
+  "  const rosterList = [...rosterIds];",
+  "  const placeholders = rosterList.map(() => \"?\").join(\", \");",
+  "  const leftover = await db.execute({",
+  "    sql: `UPDATE members SET is_current = 0",
+  "            WHERE bioguide_id NOT IN (${placeholders})`,",
+  "    args: rosterList,",
+  "  });",
+  "  const leftoverInactivated = Number(leftover.rowsAffected ?? 0);",
+].join("\n");
+
+// ── 13. The members flush ───────────────────────────────────────────────────
+{
+  const checks: Check[] = [];
+  checks.push({ what: "/api/revalidate's set holds `members`", want: true, got: REVALIDATE_TAGS.has("members"), old: OLD_REVALIDATE_TAGS.has("members") });
+  checks.push({
+    what: `every tag the old set held is still held (${OLD_REVALIDATE_TAGS.size})`,
+    want: true,
+    got: [...OLD_REVALIDATE_TAGS].every((t) => REVALIDATE_TAGS.has(t)),
+    old: [...OLD_REVALIDATE_TAGS].every((t) => OLD_REVALIDATE_TAGS.has(t)),
+  });
+  // Each flush runs on a stub fetch that records what it was asked to send, and answers 200.
+  type Flush = (tag: string, opts: FlushRemoteOptions) => Promise<unknown>;
+  const requestsOf = async (flush: Flush, env: Record<string, string | undefined>) => {
+    const sent: Array<{ method: string; url: string; authorization: string | null }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({ method: init?.method ?? "GET", url: String(input), authorization: new Headers(init?.headers).get("authorization") });
+      return new Response(JSON.stringify({ ok: true, tag: "members" }), { status: 200 });
+    }) as typeof fetch;
+    await flush("members", { env, fetchImpl, log: () => {} });
+    return sent.length === 0 ? null : sent;
+  };
+  const STUB_ENV = { REVALIDATE_URL: "https://stub.invalid/api/revalidate", CRON_SECRET: "stub-secret" };
+  checks.push({
+    what: "flushTagRemote(\"members\") on the stub env sends one request",
+    want: [{ method: "POST", url: "https://stub.invalid/api/revalidate?tag=members", authorization: "Bearer stub-secret" }],
+    got: await requestsOf(flushTagRemote, STUB_ENV),
+    old: await requestsOf(oldFlushTagRemote, STUB_ENV),
+  });
+  checks.push({ what: "on an empty env it sends none", want: null, got: await requestsOf(flushTagRemote, {}), old: await requestsOf(oldFlushTagRemote, {}) });
+  // Read as text: the UPDATE and the call both present, the call after the UPDATE.
+  const flushAfterUpdate = (text: string) => {
+    const update = text.indexOf("UPDATE members SET is_current = 0");
+    const call = text.indexOf("flushTagRemote(\"members\"");
+    return update >= 0 && call > update;
+  };
+  checks.push({
+    what: "scripts/sync-members.ts calls flushTagRemote(\"members\") after its leftover UPDATE",
+    want: true,
+    got: flushAfterUpdate(readFileSync("scripts/sync-members.ts", "utf8")),
+    old: flushAfterUpdate(OLD_SYNC_MEMBERS_END),
+  });
+  cases.push({ name: "13. the members sync flushes `members` after it writes, and /api/revalidate accepts it", checks });
 }
 
 // ── Report ──────────────────────────────────────────────────────────────────
