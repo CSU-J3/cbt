@@ -64,6 +64,19 @@
 //      POST to ?tag=members with the Bearer header, and none on an empty env;
 //      and scripts/sync-members.ts, read as text, calls it after its leftover
 //      UPDATE.
+// HO 844 added:
+//  13, three more checks: flushTagRemote("a b&c") on the stub env sends one
+//      POST to ?tag=a%20b%26c, and an env holding REVALIDATE_URL alone or
+//      CRON_SECRET alone sends none;
+//  14. every cached reader that reads the `members` table carries the
+//      `members` tag: HO 843's claim-10 instrument, ported (the TypeScript
+//      parser over every unstable_cache reader in app/ and lib/, through
+//      same-file helpers and imports two hops deep), names none without it;
+//  15. no script posts /api/revalidate by hand: no file under scripts/
+//      outside scripts/diagnostic/ reads process.env.REVALIDATE_URL (or
+//      through a name bound to process.env) or fetches a URL naming
+//      api/revalidate (inline or in a same-file const), the seven that did
+//      now call flushTagRemote, and every script that calls it imports it.
 //
 // THE CONTROLS (HO 838, guard 5: a clock-set case proves a boundary only if
 // the old code fails it). Each case is also run against the code it replaces,
@@ -79,13 +92,19 @@
 // its `dtMs <= skipMs`, case 11 against no look-back (the tail kept only its
 // own frontier), and case 12 against no tail (the amendments sync listed the
 // current Congress only); and (HO 843) case 13 against `8ffd316`'s tag list and
-// no flush. The check is red unless every case
+// no flush; and (HO 844) case 13's three new checks against the same no-flush
+// stub, case 14 against a copy of lib/queries.ts with `members` taken back out
+// of the 29 readers' arrays (the copy must name exactly those 29), and case 15
+// against `56eae70`'s count of seven scripts reading process.env.REVALIDATE_URL.
+// The check is red unless every case
 // holds on the code AND fails on its old counterpart, so a control that stops
 // firing turns CI red too.
 //
 //   npm run check:rollover
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { createClient } from "@libsql/client";
+import ts from "typescript";
 import { amendmentsTail } from "../lib/amendments-sync";
 import { flushTagRemote, type FlushRemoteOptions } from "../lib/cache/flush-remote";
 import { REVALIDATE_TAGS } from "../lib/cache/revalidate-tags";
@@ -463,13 +482,13 @@ const OLD_SYNC_MEMBERS_END = [
   });
   // Each flush runs on a stub fetch that records what it was asked to send, and answers 200.
   type Flush = (tag: string, opts: FlushRemoteOptions) => Promise<unknown>;
-  const requestsOf = async (flush: Flush, env: Record<string, string | undefined>) => {
+  const requestsOf = async (flush: Flush, env: Record<string, string | undefined>, tag = "members") => {
     const sent: Array<{ method: string; url: string; authorization: string | null }> = [];
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       sent.push({ method: init?.method ?? "GET", url: String(input), authorization: new Headers(init?.headers).get("authorization") });
       return new Response(JSON.stringify({ ok: true, tag: "members" }), { status: 200 });
     }) as typeof fetch;
-    await flush("members", { env, fetchImpl, log: () => {} });
+    await flush(tag, { env, fetchImpl, log: () => {} });
     return sent.length === 0 ? null : sent;
   };
   const STUB_ENV = { REVALIDATE_URL: "https://stub.invalid/api/revalidate", CRON_SECRET: "stub-secret" };
@@ -492,7 +511,351 @@ const OLD_SYNC_MEMBERS_END = [
     got: flushAfterUpdate(readFileSync("scripts/sync-members.ts", "utf8")),
     old: flushAfterUpdate(OLD_SYNC_MEMBERS_END),
   });
+  // HO 844: a tag that needs escaping, and an env holding only one of the two values.
+  checks.push({
+    what: "flushTagRemote(\"a b&c\") on the stub env sends one request, the tag escaped",
+    want: [{ method: "POST", url: "https://stub.invalid/api/revalidate?tag=a%20b%26c", authorization: "Bearer stub-secret" }],
+    got: await requestsOf(flushTagRemote, STUB_ENV, "a b&c"),
+    old: await requestsOf(oldFlushTagRemote, STUB_ENV, "a b&c"),
+  });
+  const URL_ONLY = { REVALIDATE_URL: STUB_ENV.REVALIDATE_URL };
+  const SECRET_ONLY = { CRON_SECRET: STUB_ENV.CRON_SECRET };
+  checks.push({ what: "an env holding REVALIDATE_URL alone sends none", want: null, got: await requestsOf(flushTagRemote, URL_ONLY), old: await requestsOf(oldFlushTagRemote, URL_ONLY) });
+  checks.push({ what: "an env holding CRON_SECRET alone sends none", want: null, got: await requestsOf(flushTagRemote, SECRET_ONLY), old: await requestsOf(oldFlushTagRemote, SECRET_ONLY) });
   cases.push({ name: "13. the members sync flushes `members` after it writes, and /api/revalidate accepts it", checks });
+}
+
+// ── The old code HO 844 replaced, from 56eae70 ──────────────────────────────
+// lib/queries.ts: the 29 cached readers whose SQL read the `members` table
+// without carrying the tag (HO 843 STEP 0 claim 10; HO 844 STEP 0 claim 4), in
+// source order. Case 14's control takes `members` back out of these arrays.
+const OLD_UNTAGGED_MEMBERS_READERS = [
+  "getNewBillsThisWeek", "getRaceResult", "getGeneralBallots", "getRaceResults", "getIncumbentOnBallot",
+  "getIncumbentQualifiers", "getMostCompetitiveRaces", "getRacesIndex", "getBattlefieldSeats", "getSeatOutlook",
+  "getBillAmendments", "getBillAmendmentVotes", "getAmendmentsSummary", "getAmendments", "getSenateAmendmentMotions",
+  "getMemberFundraising", "getMemberIdeology", "getPolarizationBand", "getIdeologyStrip", "getParticipationStrip",
+  "absenceWatchCached", "getNewsMemberRailCountsCached", "getFeedBills", "getStaleBills", "getCommitteeRoster",
+  "getStageChanges", "getChamberParticipationContext", "getCommitteeMembers", "getBillCosponsors",
+];
+// scripts/: the seven that read process.env.REVALIDATE_URL and posted the
+// route themselves, each catch printing the error (HO 844 STEP 0 claim 6).
+const OLD_HAND_FLUSH_SCRIPTS = [
+  "scripts/backfill-clusters.ts", "scripts/backfill-report-counts.ts", "scripts/classify-ceremonial.ts",
+  "scripts/reconcile-cosponsor-count-677.ts", "scripts/sync-fec.ts", "scripts/sync-pac-ie.ts", "scripts/sync-race-ratings.ts",
+];
+
+// Source reading for cases 14 and 15: the TypeScript parser alone (no type
+// check, no import of the code read). Paths are repo-relative with forward
+// slashes; `overrides` stands a text in for a file's.
+const relPath = (p: string) => path.relative(".", p).replace(/\\/g, "/");
+function walkSource(dir: string, keep: (rel: string) => boolean, acc: string[] = []): string[] {
+  for (const e of readdirSync(dir)) {
+    const p = path.join(dir, e);
+    if (statSync(p).isDirectory()) {
+      if (e !== "node_modules" && !e.startsWith(".")) walkSource(p, keep, acc);
+    } else if (keep(relPath(p))) acc.push(relPath(p));
+  }
+  return acc;
+}
+const scriptKindOf = (file: string) =>
+  file.endsWith(".tsx") ? ts.ScriptKind.TSX : /\.(mjs|js|cjs)$/.test(file) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+const parseText = (file: string, text: string) => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindOf(file));
+// An unstable_cache call's name: the variable it initializes, else the named
+// function that returns it.
+function cacheReaderName(call: ts.CallExpression): string {
+  let p: ts.Node | undefined = call.parent;
+  if (p && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name)) return p.name.text;
+  while (p && !(ts.isFunctionDeclaration(p) && p.name)) p = p.parent;
+  return p && ts.isFunctionDeclaration(p) && p.name ? p.name.text : "(anonymous)";
+}
+const isCacheCall = (n: ts.Node): n is ts.CallExpression =>
+  ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "unstable_cache";
+function tagsArrayOf(call: ts.CallExpression): ts.ArrayLiteralExpression | null {
+  const opts = call.arguments[2];
+  if (!opts || !ts.isObjectLiteralExpression(opts)) return null;
+  for (const pr of opts.properties) {
+    if (ts.isPropertyAssignment(pr) && ts.isIdentifier(pr.name) && pr.name.text === "tags" && ts.isArrayLiteralExpression(pr.initializer)) return pr.initializer;
+  }
+  return null;
+}
+
+// Case 14's instrument, HO 843's claim-10 reader (843-artifacts/step0-readers-843.mjs)
+// ported: a reader reads `members` when the SQL test matches the string and
+// template text it reaches (SQL comments dropped, JS comments never read):
+// through its own callback, every same-file function or constant it names, and
+// imported repo functions two hops deep.
+const SQL_MEMBERS = /\b(FROM|JOIN)\s+members\b/i;
+type CacheReader = { file: string; name: string; tags: string[]; readsMembers: boolean };
+function cacheReaders(files: string[], overrides: Map<string, string> = new Map()): CacheReader[] {
+  const parsed = new Map<string, ts.SourceFile>();
+  const parse = (file: string) => {
+    let sf = parsed.get(file);
+    if (!sf) {
+      sf = parseText(file, overrides.get(file) ?? readFileSync(file, "utf8"));
+      parsed.set(file, sf);
+    }
+    return sf;
+  };
+  const literalText = (node: ts.Node) => {
+    const out: string[] = [];
+    const visit = (n: ts.Node) => {
+      if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) out.push(n.text);
+      else if (ts.isTemplateExpression(n)) {
+        out.push(n.head.text);
+        for (const s of n.templateSpans) out.push(s.literal.text);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    return out.join("\n").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+  };
+  const namedIds = (node: ts.Node) => {
+    const out = new Set<string>();
+    const visit = (n: ts.Node) => {
+      if (ts.isIdentifier(n)) {
+        const p = n.parent;
+        const isPropName = (ts.isPropertyAccessExpression(p) && p.name === n) || (ts.isPropertyAssignment(p) && p.name === n);
+        if (!isPropName) out.add(n.text);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    return out;
+  };
+  type Decls = { decls: Map<string, ts.Node>; imports: Map<string, { file: string; orig: string }> };
+  const declsCache = new Map<string, Decls>();
+  const declsOf = (file: string): Decls => {
+    const hit = declsCache.get(file);
+    if (hit) return hit;
+    const decls = new Map<string, ts.Node>();
+    const imports = new Map<string, { file: string; orig: string }>();
+    for (const st of parse(file).statements) {
+      if (ts.isFunctionDeclaration(st) && st.name) decls.set(st.name.text, st);
+      else if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name) && d.initializer) decls.set(d.name.text, d.initializer);
+      } else if (ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && st.importClause?.namedBindings && ts.isNamedImports(st.importClause.namedBindings)) {
+        const spec = st.moduleSpecifier.text;
+        const base = spec.startsWith("@/") ? spec.slice(2) : spec.startsWith(".") ? path.posix.join(path.posix.dirname(file), spec) : null;
+        if (!base) continue;
+        const target = [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`].find((p) => overrides.has(p) || existsSync(p));
+        if (!target) continue;
+        for (const el of st.importClause.namedBindings.elements) imports.set(el.name.text, { file: target, orig: (el.propertyName ?? el.name).text });
+      }
+    }
+    const r = { decls, imports };
+    declsCache.set(file, r);
+    return r;
+  };
+  const reaches = (file: string, node: ts.Node, seen: Set<string>, hops: number): boolean => {
+    if (SQL_MEMBERS.test(literalText(node))) return true;
+    const { decls, imports } = declsOf(file);
+    for (const id of namedIds(node)) {
+      const key = `${file}#${id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const local = decls.get(id);
+      if (local) {
+        if (reaches(file, local, seen, hops)) return true;
+        continue;
+      }
+      const imp = imports.get(id);
+      if (imp && hops > 0) {
+        const target = declsOf(imp.file).decls.get(imp.orig);
+        if (target && reaches(imp.file, target, seen, hops - 1)) return true;
+      }
+    }
+    return false;
+  };
+  const out: CacheReader[] = [];
+  for (const file of files) {
+    const sf = parse(file);
+    const visit = (n: ts.Node) => {
+      if (isCacheCall(n)) {
+        const name = cacheReaderName(n);
+        const arr = tagsArrayOf(n);
+        const tags = arr ? arr.elements.map((e) => (ts.isStringLiteral(e) ? e.text : `<${e.getText(sf)}>`)) : [];
+        const fn = n.arguments[0];
+        out.push({ file, name, tags, readsMembers: fn ? reaches(file, fn, new Set([`${file}#${name}`]), 2) : false });
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  }
+  return out;
+}
+// The control's copy: the text with "members" taken out of the named readers' tags arrays.
+function withoutMembersTag(file: string, text: string, names: Set<string>): string {
+  const sf = parseText(file, text);
+  const cuts: Array<[number, number]> = [];
+  const visit = (n: ts.Node) => {
+    const arr = isCacheCall(n) && names.has(cacheReaderName(n)) ? tagsArrayOf(n) : null;
+    if (arr) {
+      const els = arr.elements;
+      const i = els.findIndex((e) => ts.isStringLiteral(e) && e.text === "members");
+      const [at, prev, next] = [els[i], els[i - 1], els[i + 1]];
+      if (at && prev) cuts.push([prev.getEnd(), at.getEnd()]);
+      else if (at) cuts.push([at.getStart(sf), next ? next.getStart(sf) : at.getEnd()]);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  let out = text;
+  for (const [a, b] of cuts.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + out.slice(b);
+  return out;
+}
+
+// ── 14. Every reader of the members table carries `members` ─────────────────
+{
+  const checks: Check[] = [];
+  const isSource = (rel: string) => /\.(ts|tsx)$/.test(rel) && !rel.endsWith(".d.ts");
+  const files = [...walkSource("app", isSource), ...walkSource("lib", isSource)];
+  const cacheFiles = (overrides: Map<string, string>) => files.filter((f) => (overrides.get(f) ?? readFileSync(f, "utf8")).includes("unstable_cache"));
+  const untagged = (rs: CacheReader[]) => rs.filter((r) => r.readsMembers && !r.tags.includes("members")).map((r) => r.name).sort();
+  const here = cacheReaders(cacheFiles(new Map()));
+  const copy = new Map([["lib/queries.ts", withoutMembersTag("lib/queries.ts", readFileSync("lib/queries.ts", "utf8"), new Set(OLD_UNTAGGED_MEMBERS_READERS))]]);
+  const copyUntagged = untagged(cacheReaders(cacheFiles(copy), copy));
+  const readingMembers = here.filter((r) => r.readsMembers).length;
+  checks.push({
+    what: `every cached reader in app/ and lib/ whose SQL reads the members table carries \`members\` (${here.length} readers, ${readingMembers} read the table)`,
+    want: [],
+    got: untagged(here),
+    old: copyUntagged,
+  });
+  checks.push({
+    what: `the copy with \`members\` taken out of the ${OLD_UNTAGGED_MEMBERS_READERS.length} readers' arrays names exactly those ${OLD_UNTAGGED_MEMBERS_READERS.length}`,
+    want: [...OLD_UNTAGGED_MEMBERS_READERS].sort(),
+    got: copyUntagged,
+    old: copyUntagged,
+  });
+  // The instrument's own controls, one input each.
+  const plant = (body: string) => {
+    const f = "lib/__plant-844.ts";
+    const rs = cacheReaders([f], new Map([[f, body]]));
+    const only = rs.length === 1 ? rs[0] : undefined;
+    return only ? only.readsMembers : `found ${rs.length} readers`;
+  };
+  const viaHelper = plant("function helper(db) { return db.execute(`SELECT x FROM member_ideology mi JOIN members m ON m.bioguide_id = mi.bioguide_id`); }\nexport const r = unstable_cache(async () => helper(getDb()), ['a'], { revalidate: 60, tags: ['plant'] });");
+  const sqlComment = plant("export const r = unstable_cache(async () => getDb().execute(`SELECT * FROM member_ideology /* FROM members */`), ['b'], { revalidate: 60, tags: ['plant'] });");
+  const jsComment = plant("export const r = unstable_cache(async () => { /* SELECT * FROM members */ return 1; }, ['c'], { revalidate: 60, tags: ['plant'] });");
+  checks.push({ what: "a planted reader that JOINs members through a same-file helper reads it", want: true, got: viaHelper, old: viaHelper });
+  checks.push({ what: "a planted reader of member_ideology, FROM members inside an SQL comment, doesn't", want: false, got: sqlComment, old: sqlComment });
+  checks.push({ what: "a planted reader with FROM members in a JS comment only doesn't", want: false, got: jsComment, old: jsComment });
+  cases.push({ name: "14. every cached reader that reads the members table carries the members tag", checks });
+}
+
+// ── 15. No script posts /api/revalidate by hand ─────────────────────────────
+{
+  const checks: Check[] = [];
+  const inScope = (rel: string) => rel.startsWith("scripts/") && !rel.startsWith("scripts/diagnostic/") && /\.(ts|mts|mjs|js|cjs)$/.test(rel);
+  // Casts, parentheses and `!` don't change what an expression reads.
+  const unwrap = (e: ts.Expression): ts.Expression => {
+    let x = e;
+    while (ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isNonNullExpression(x) || ts.isTypeAssertionExpression(x) || ts.isSatisfiesExpression(x)) x = x.expression;
+    return x;
+  };
+  const isProcessEnv = (e: ts.Expression) => {
+    const x = unwrap(e);
+    return ts.isPropertyAccessExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === "process" && x.name.text === "env";
+  };
+  // An env read is REVALIDATE_URL taken from process.env or a name bound to it in the file (`const env = process.env`,
+  // `import { env } from "node:process"`), by dot, by a string key or by destructuring. A computed key
+  // (`process.env[name]`, classify-ceremonial's scrub) isn't one. A route fetch is a call of `fetch` or `<x>.fetch`
+  // whose URL argument names api/revalidate in its own text or in the initializer of the same-file const it names.
+  const scan = (file: string, text: string) => {
+    const sf = parseText(file, text);
+    const r = { readsEnv: false, fetchesRoute: false, callsHelper: false, importsHelper: false };
+    const envNames = new Set<string>();
+    const inits = new Map<string, ts.Expression>();
+    const bind = (n: ts.Node) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+        inits.set(n.name.text, n.initializer);
+        if (isProcessEnv(n.initializer)) envNames.add(n.name.text);
+      }
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && /^(node:)?process$/.test(n.moduleSpecifier.text)) {
+        const nb = n.importClause?.namedBindings;
+        if (nb && ts.isNamedImports(nb)) for (const el of nb.elements) if ((el.propertyName ?? el.name).text === "env") envNames.add(el.name.text);
+      }
+      ts.forEachChild(n, bind);
+    };
+    bind(sf);
+    const isEnv = (e: ts.Expression) => {
+      const x = unwrap(e);
+      return isProcessEnv(x) || (ts.isIdentifier(x) && envNames.has(x.text));
+    };
+    const namesRoute = (e: ts.Expression) => {
+      if (e.getText(sf).includes("api/revalidate")) return true;
+      const x = unwrap(e);
+      const init = ts.isIdentifier(x) ? inits.get(x.text) : undefined;
+      return !!init && init.getText(sf).includes("api/revalidate");
+    };
+    const visit = (n: ts.Node) => {
+      if (ts.isPropertyAccessExpression(n) && isEnv(n.expression) && n.name.text === "REVALIDATE_URL") r.readsEnv = true;
+      if (ts.isElementAccessExpression(n) && isEnv(n.expression) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === "REVALIDATE_URL") r.readsEnv = true;
+      if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) && n.initializer && isEnv(n.initializer)) {
+        for (const el of n.name.elements) {
+          const key = el.propertyName ?? el.name;
+          if (ts.isIdentifier(key) && key.text === "REVALIDATE_URL") r.readsEnv = true;
+        }
+      }
+      if (ts.isCallExpression(n)) {
+        const callee = unwrap(n.expression);
+        const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : null;
+        const url = n.arguments[0];
+        if (name === "fetch" && url && namesRoute(url)) r.fetchesRoute = true;
+        if (name === "flushTagRemote") r.callsHelper = true;
+      }
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && /(^|\/)lib\/cache\/flush-remote$/.test(n.moduleSpecifier.text)) {
+        const nb = n.importClause?.namedBindings;
+        if (nb && ts.isNamedImports(nb) && nb.elements.some((el) => (el.propertyName ?? el.name).text === "flushTagRemote")) r.importsHelper = true;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return r;
+  };
+  const scanned = walkSource("scripts", inScope).map((f) => ({ file: f, ...scan(f, readFileSync(f, "utf8")) }));
+  const envReaders = scanned.filter((s) => s.readsEnv).map((s) => s.file);
+  const sevenOnHelper = OLD_HAND_FLUSH_SCRIPTS.every((f) => scanned.some((s) => s.file === f && s.callsHelper && s.importsHelper));
+  checks.push({
+    what: `scripts outside scripts/diagnostic/ that read process.env.REVALIDATE_URL (of ${scanned.length} scanned: ${envReaders.join(", ") || "none"})`,
+    want: 0,
+    got: envReaders.length,
+    old: OLD_HAND_FLUSH_SCRIPTS.length,
+  });
+  checks.push({ what: "each of the seven calls flushTagRemote, imported from lib/cache/flush-remote", want: true, got: sevenOnHelper, old: false });
+  const callersWithoutImport = scanned.filter((s) => s.callsHelper && !s.importsHelper).map((s) => s.file);
+  checks.push({ what: "every script that calls flushTagRemote imports it", want: [], got: callersWithoutImport, old: [] });
+  const literalPosts = scanned.filter((s) => s.fetchesRoute).map((s) => s.file);
+  checks.push({ what: "no script fetches a URL naming api/revalidate", want: [], got: literalPosts, old: [] });
+  // The scanner's own controls, one input shape each.
+  const p = (body: string) => scan("scripts/__plant-844.ts", body);
+  const dot = p("const u = process.env.REVALIDATE_URL;").readsEnv;
+  const bracket = p("const u = process.env[\"REVALIDATE_URL\"];").readsEnv;
+  const destructured = p("const { REVALIDATE_URL: u } = process.env;").readsEnv;
+  const commentOnly = p("// process.env.REVALIDATE_URL\nconst s = \"process.env.REVALIDATE_URL\";").readsEnv;
+  const routeLiteral = p("await fetch(`${base}/api/revalidate?tag=x`, { method: \"POST\" });").fetchesRoute;
+  const alias = p("const env = process.env;\nconst u = env.REVALIDATE_URL;").readsEnv;
+  const cast = p("const u = (process.env as Record<string, string>).REVALIDATE_URL;").readsEnv;
+  const imported = p("import { env } from \"node:process\";\nconst u = env.REVALIDATE_URL;").readsEnv;
+  const computed = p("for (const name of [\"REVALIDATE_URL\"] as const) { const v = process.env[name]; }").readsEnv;
+  const otherObject = p("const stub = { REVALIDATE_URL: \"https://stub.invalid\" };\nconst u = stub.REVALIDATE_URL;").readsEnv;
+  const constUrl = p("const URL_ = \"https://x.invalid/api/revalidate?tag=races\";\nawait fetch(URL_, { method: \"POST\" });").fetchesRoute;
+  const globalFetch = p("await globalThis.fetch(`${base}/api/revalidate?tag=x`, { method: \"POST\" });").fetchesRoute;
+  const scope = [inScope("scripts/sync-x.ts"), inScope("scripts/diagnostic/x.ts"), inScope("scripts/x.mjs")];
+  checks.push({ what: "the scanner reads process.env.REVALIDATE_URL", want: true, got: dot, old: dot });
+  checks.push({ what: "the scanner reads process.env[\"REVALIDATE_URL\"]", want: true, got: bracket, old: bracket });
+  checks.push({ what: "the scanner reads a destructured REVALIDATE_URL", want: true, got: destructured, old: destructured });
+  checks.push({ what: "the scanner reads it through `const env = process.env`", want: true, got: alias, old: alias });
+  checks.push({ what: "the scanner reads it through a cast of process.env", want: true, got: cast, old: cast });
+  checks.push({ what: "the scanner reads it through `env` imported from node:process", want: true, got: imported, old: imported });
+  checks.push({ what: "the scanner leaves a computed key alone (classify-ceremonial's scrub)", want: false, got: computed, old: computed });
+  checks.push({ what: "the scanner leaves another object's REVALIDATE_URL alone (case 13's stub env)", want: false, got: otherObject, old: otherObject });
+  checks.push({ what: "the scanner skips the name in a comment and a string", want: false, got: commentOnly, old: commentOnly });
+  checks.push({ what: "the scanner reads a fetch of a URL naming api/revalidate", want: true, got: routeLiteral, old: routeLiteral });
+  checks.push({ what: "the scanner reads a fetch of a const holding that URL (HO 773's flush shape)", want: true, got: constUrl, old: constUrl });
+  checks.push({ what: "the scanner reads globalThis.fetch", want: true, got: globalFetch, old: globalFetch });
+  checks.push({ what: "the scope takes scripts/, leaves scripts/diagnostic/, and reads .mjs", want: [true, false, true], got: scope, old: scope });
+  cases.push({ name: "15. no script posts /api/revalidate by hand: every flush goes through flushTagRemote", checks });
 }
 
 // ── Report ──────────────────────────────────────────────────────────────────
