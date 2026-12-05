@@ -4253,3 +4253,23 @@ Reads 1 to 5 re-ran on Nov 3's build with the same result (`nov3/reads-change.js
 - `getMostCompetitiveRaces` reads `members` under `race-ratings`, which no cron has flushed since HO 834. A route does, so claim 10's rule doesn't flag it.
 - The FF go owes the deploy readings, prod's route answering `?tag=members` 200, and `/members/H001103` answering 200.
 - **Also notes now run through HO 843.**
+
+**Also (HO 844): every cached reader of the `members` table carries the `members` tag, and every script's flush goes through `flushTagRemote`.** Jan 3's flush now reaches the 29 readers HO 843's STEP 0 named, and no script posts `/api/revalidate` by hand or prints a flush error's message. On `844-review` from `56eae70`.
+
+- HO 843's FF took `main` `8ffd316..56eae70` at 10:21:48 AM MST Dec 5, no force: Production `8312891891`; `ci.yml` `47547401343`, *Rollover (120th)* at 13 cases; `e2e-prod` `47547477762`, 237 of 237, the smoke job 9m20s; `/api/health` 200. Prod's `members` flush answered 200 at 10:25:02 AM MST.
+- STEP 0 held on all 11 claims. HO 843's instrument, rerun at HEAD, names the same 29 readers without the tag and the same 15 with it. Two files hold `unstable_cache` calls, since `app/api/markets/latest/route.ts` names it in a comment only. `classify-ceremonial.ts` holds a second hand flush, `revalidateLabelled`, which a `--label` run takes.
+- The 29 `tags` arrays gain `"members"` at their end, placed by the parser's positions. 44 readers carry it now, and none reads the table without it.
+- The seven scripts call `flushTagRemote` with the tag each posted, `bills` named outright for the two that leaned on the route's default. Each keeps its trigger, and the env check sits in the helper. The three that never read the answer log its status, and the 677 reconcile's committed-writes warning prints for every answer outside 2xx.
+- `classify-ceremonial`'s labelled run writes the helper's line to its run log, and the response body it kept before is gone.
+- HO 835's attribution diagnostic reads `REVALIDATE_TAGS`, and its route-tag line lists the 15, where `56eae70` lists none.
+- `check:rollover` reads 15 of 15. Case 13 gains an escaped tag and the two one-value envs, its old code failing 4 of 8. Case 14 ports HO 843's claim-10 instrument, and its control, a copy without the tag, names exactly the 29. Case 15 scans `scripts/` outside `scripts/diagnostic/` by AST, its old count 7.
+- Six mutations each turned their case red: `sync-fec.ts` at `56eae70`, `getMemberIdeology` without the tag, `&&` for `||`, no `encodeURIComponent`, a new script's inline fetch, and HO 773's flush (a const URL) copied into `scripts/`.
+- The review (four lenses, a skeptic a finding) found 8, and 2 stood. Case 14's index reads failed `typecheck` under `noUncheckedIndexedAccess` and are guarded now. `flush-remote.ts`'s header named the deleted `flushTag` and one caller, corrected in the scripts' commit as a forced consequence.
+- Case 15 also catches `REVALIDATE_URL` read through a name bound to `process.env`, a cast or `env` from `node:process`, and a fetch of a const holding the route's URL. No script does any of that today.
+- The leak probe (`leak-probe-844.ts`) logged `TypeError` alone for a CR, LF and NUL dummy, and the draft's catch, its control, still leaked.
+- The three `member-ideology` OPEN LOOPS lines close on the tag, and the reconcile reads 285 / 415 / 700.
+- `classify-ceremonial`'s `scrub()` reads `REVALIDATE_URL` through a computed key to take the URL out of a labelled run's output. It posts nothing, and case 15 leaves a computed key alone.
+- HO 835's diagnostic knows a hand `fetch()` POST and not a `flushTagRemote` call, so at the tip its scripts column drops the seven flushers, as it dropped HO 843's `sync-members`. It also reads the stub URLs in `check-rollover.ts` as printed instructions: `members` and `a` from case 13, and `x` and `races` from case 15's plants. Guard 3 kept the chore to the one read.
+- Next 16 keys `unstable_cache` on the callback, key parts and arguments, so no key moved. Whether an entry stored before the deploy answers to the new tag is the cache handler's business, and every one of the 29 revalidates within a day, four weeks before Jan 3.
+- The FF go owes the deploy readings: `verify:deploy` with the Production record, `ci.yml` with *Rollover (120th)* at 15 cases, `e2e-prod` (237 expected) and `/api/health`.
+- **Also notes now run through HO 844.**

@@ -330,3 +330,11 @@ HO 834's B1 read on Nov 25, grouped by `request_path`, compared only the slots t
 - Slot reads hold 100 rows or fewer: 1,000 s at 10 s, divided by the group count when grouped.
 - The read drills hour → minute → 10 s, and each level is summed against the one above before anything is read off it.
 - A control read without the `/` filter (all Production invocations) tells an empty range from an un-ingested one.
+
+## A catch that prints a fetch error can print the Authorization header (HO 843's review, Dec 2026)
+
+Node's `fetch` checks each header value before it opens a socket. A value holding a CR, LF or NUL makes it reject with a `TypeError` whose message quotes the whole value, `Headers.append: "Bearer <secret>" is an invalid header value.` A catch that prints `e.message`, or `e` itself, prints the secret with it. dotenv turns `KEY="a\nb"` into a real newline, so one malformed `.env` line is enough. `redactSecrets` (`lib/redact.ts`) covers only the strings passed through it, and of the seven scripts that posted `/api/revalidate` by hand, only `classify-ceremonial`'s labelled run printed its catch that way.
+
+HO 843's review found the shape in `flushTagRemote`'s first draft, whose catch printed `${e.name}: ${e.message}`. `843-artifacts/leak-probe-843.ts` holds the fix against a dummy secret of each shape, with the real `fetch` aimed at a free local port and the draft's catch as its control, which leaks all three. Port 9 and the other ports `fetch` blocks reject with "bad port" and no cause code, so the probe uses a free high port. HO 844's Leg C reran it at `844-review` (`844-artifacts/leak-probe-844.log`): the helper logged `TypeError` alone for each shape, and the control still leaked.
+
+`flushTagRemote` (`lib/cache/flush-remote.ts`) prints the error's name and its cause's code (`TypeError (ECONNREFUSED)`), never its message. HO 844 moved the seven scripts onto it, and `check:rollover` case 15 keeps every script there. No file under `scripts/` outside `scripts/diagnostic/` reads `process.env.REVALIDATE_URL` or fetches a URL naming `api/revalidate`, the seven call `flushTagRemote`, and every script that calls it imports it.
