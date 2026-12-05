@@ -652,9 +652,10 @@ function whoRuns(e) {
   return [...new Set(out)];
 }
 const expiryOut = expiries.filter((e) => !e.file.startsWith("scripts/diagnostic/")).map((e) => ({ ...e, runs: whoRuns(e) }));
-// /api/revalidate's allowed tags: the string literals in its ALLOWED_TAGS initializer.
+// /api/revalidate's allowed tags: the string literals in REVALIDATE_TAGS' initializer (lib/cache/revalidate-tags.ts,
+// where HO 843 moved the route's ALLOWED_TAGS; HO 844 points this read there).
 const allowed = new Set();
-const rv = F.get("app/api/revalidate/route.ts")?.decls.get("ALLOWED_TAGS");
+const rv = F.get("lib/cache/revalidate-tags.ts")?.decls.get("REVALIDATE_TAGS");
 if (rv?.node.initializer) (function lit(n) { if (ts.isStringLiteral(n)) allowed.add(n.text); ts.forEachChild(n, lit); })(rv.node.initializer);
 const tagsOfText = (t) => [...String(t).matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1]);
 const routeTags = [...new Set(rows.flatMap((r) => tagsOfText(r.tags)))].sort();
