@@ -779,7 +779,7 @@ export const getNewBillsThisWeek = unstable_cache(
     return rs.rows.map(rowToFeedBill);
   },
   ["getNewBillsThisWeek"],
-  { revalidate: 3600, tags: ["bills", "news-breaking"] },
+  { revalidate: 3600, tags: ["bills", "news-breaking", "members"] },
 );
 
 export type TopicCount = {
@@ -2193,7 +2193,7 @@ export const getRaceRoster = unstable_cache(
 export const getRaceResult = unstable_cache(
   async (raceId: string): Promise<RaceResultReading> => readRaceResult(getDb(), raceId),
   ["getRaceResult"],
-  { revalidate: 86400, tags: ["general-ballot", "races"] },
+  { revalidate: 86400, tags: ["general-ballot", "races", "members"] },
 );
 
 // HO 758: the battlefield band's results line, once election day has passed.
@@ -2323,7 +2323,7 @@ export type {
 export const getGeneralBallots = unstable_cache(
   async (cycle: number): Promise<GeneralBallots> => readGeneralBallots(getDb(), cycle),
   ["getGeneralBallots"],
-  { revalidate: 86400, tags: ["races", "general-ballot", "race-ratings"] },
+  { revalidate: 86400, tags: ["races", "general-ballot", "race-ratings", "members"] },
 );
 
 // What the member page prints for each of those members, batched. The key is
@@ -2362,7 +2362,7 @@ export const getPalestinePools = unstable_cache(
 export const getRaceResults = unstable_cache(
   async (cycle: number): Promise<Record<string, RaceResultWithMarks>> => readRaceResults(getDb(), cycle),
   ["getRaceResults"],
-  { revalidate: 3600, tags: ["general-ballot", "races"] },
+  { revalidate: 3600, tags: ["general-ballot", "races", "members"] },
 );
 
 // HO 750 — is the seat's stored incumbent printed on the race's November
@@ -2385,7 +2385,7 @@ export type { IncumbentOnBallotReading };
 export const getIncumbentOnBallot = unstable_cache(
   async (raceId: string): Promise<IncumbentOnBallotReading> => readIncumbentOnBallot(getDb(), raceId),
   ["getIncumbentOnBallot"],
-  { revalidate: 86400, tags: ["general-ballot", "races"] },
+  { revalidate: 86400, tags: ["general-ballot", "races", "members"] },
 );
 
 // HO 759 (the class line above, ruled C): what a card says of a stored
@@ -2403,7 +2403,7 @@ export type { IncumbentQualifier };
 export const getIncumbentQualifiers = unstable_cache(
   async (cycle: number): Promise<Record<string, IncumbentQualifier>> => readIncumbentQualifiers(getDb(), cycle),
   ["getIncumbentQualifiers"],
-  { revalidate: 86400, tags: ["general-ballot", "races"] },
+  { revalidate: 86400, tags: ["general-ballot", "races", "members"] },
 );
 
 // HO 210 Pass 2: all candidates for a cycle in one query so the pinned map card
@@ -3097,7 +3097,7 @@ export const getMostCompetitiveRaces = unstable_cache(
     return out;
   },
   ["getMostCompetitiveRaces"],
-  { revalidate: 86400, tags: ["race-ratings"] },
+  { revalidate: 86400, tags: ["race-ratings", "members"] },
 );
 
 // ---- Races index (handoff 84) -------------------------------------------
@@ -3372,7 +3372,7 @@ export const getRacesIndex = unstable_cache(
   // columns change, so the part is the stated reason rather than the only
   // guard. No other key here carries a version part.
   ["getRacesIndex", "826"],
-  { revalidate: 3600, tags: ["race-ratings", "races"] },
+  { revalidate: 3600, tags: ["race-ratings", "races", "members"] },
 );
 
 // ---- Battlefield axis (HO 254) ------------------------------------------
@@ -3471,7 +3471,7 @@ export const getBattlefieldSeats = unstable_cache(
     return out;
   },
   ["getBattlefieldSeats"],
-  { revalidate: 3600, tags: ["race-ratings", "races"] },
+  { revalidate: 3600, tags: ["race-ratings", "races", "members"] },
 );
 
 // HO 710: the seat outlook for a cycle that has no ratings yet — every seat up
@@ -3655,7 +3655,7 @@ export const getSeatOutlook = unstable_cache(
   ["getSeatOutlook"],
   // No new cache wiring: "races" is already flushed by the Kalshi cron and by a
   // manual POST /api/revalidate?tag=races after a seed. The TTL is the backstop.
-  { revalidate: 3600, tags: ["races"] },
+  { revalidate: 3600, tags: ["races", "members"] },
 );
 
 // HO 219: Kalshi chamber-control (House/Senate balance of power) for the /races
@@ -4592,7 +4592,7 @@ export const getBillAmendments = unstable_cache(
     }
   },
   ["getBillAmendments"],
-  { revalidate: 3600, tags: ["amendments"] },
+  { revalidate: 3600, tags: ["amendments", "members"] },
 );
 
 // HO 530 — Senate amendment vote outcomes for /bill/[id]. A SEPARATE cached query,
@@ -4762,7 +4762,7 @@ export const getBillAmendmentVotes = unstable_cache(
   ["getBillAmendmentVotes"],
   // `votes` flushes on a votes re-sync; `amendments` flushes on the amendments
   // cron's walk step adding House links (HO 532).
-  { revalidate: 3600, tags: ["votes", "amendments"] },
+  { revalidate: 3600, tags: ["votes", "amendments", "members"] },
 );
 
 // HO 450 — the /members/[bioguideId] AMENDMENTS SPONSORED section. The inverse
@@ -5013,7 +5013,7 @@ export const getAmendmentsSummary = unstable_cache(
   // `votes` too (HO 537): the voted block reads amendment_votes / votes / member_votes,
   // so a votes re-sync must flush this or the readout goes stale to the backstop (the
   // HO 535 getMembersRanked/getCommitteeRoster precedent).
-  { revalidate: 3600, tags: ["amendments", "votes"] },
+  { revalidate: 3600, tags: ["amendments", "votes", "members"] },
 );
 
 export interface AmendmentListRow {
@@ -5197,7 +5197,7 @@ export const getAmendments = unstable_cache(
   ["getAmendments"],
   // `votes` too (HO 537): hydratePageAmendmentVotes reads amendment_votes / votes /
   // member_votes, so a votes re-sync must flush the per-row vote lines.
-  { revalidate: 3600, tags: ["amendments", "votes"] },
+  { revalidate: 3600, tags: ["amendments", "votes", "members"] },
 );
 
 // HO 557 — the Senate motion-model surface (lib/amendment-motion-key.ts). A SECOND
@@ -5306,7 +5306,7 @@ export const getSenateAmendmentMotions = unstable_cache(
     }
   },
   ["senate-amendment-motions"],
-  { revalidate: 3600, tags: ["amendments", "votes"] },
+  { revalidate: 3600, tags: ["amendments", "votes", "members"] },
 );
 
 // HO 456 — the /nominations surface. Standalone pillar (no bill spine, no member
@@ -5604,7 +5604,7 @@ export const getMemberFundraising = unstable_cache(
     };
   },
   ["getMemberFundraising"],
-  { revalidate: 86400, tags: ["member-fundraising"] },
+  { revalidate: 86400, tags: ["member-fundraising", "members"] },
 );
 
 // HO 421: DW-NOMINATE ideology readout for the member hub. `dim1` is the
@@ -5675,7 +5675,7 @@ export const getMemberIdeology = unstable_cache(
     };
   },
   ["getMemberIdeology"],
-  { revalidate: 86400, tags: ["member-ideology"] },
+  { revalidate: 86400, tags: ["member-ideology", "members"] },
 );
 
 // HO 525 (B2): a member's LIFETIME roll-call participation, from member_career_votes
@@ -5791,7 +5791,7 @@ export const getPolarizationBand = unstable_cache(
     };
   },
   ["getPolarizationBand"],
-  { revalidate: 86400, tags: ["member-ideology"] },
+  { revalidate: 86400, tags: ["member-ideology", "members"] },
 );
 
 // HO 425: the scored DW-NOMINATE population for the /members polarization dotplot
@@ -5844,7 +5844,7 @@ export const getIdeologyStrip = unstable_cache(
     return { congress: raw == null ? null : Number(raw), dots };
   },
   ["getIdeologyStrip"],
-  { revalidate: 86400, tags: ["member-ideology"] },
+  { revalidate: 86400, tags: ["member-ideology", "members"] },
 );
 
 // HO 527: /members participation dotplot — the population twin of getIdeologyStrip,
@@ -5924,7 +5924,7 @@ export const getParticipationStrip = unstable_cache(
     return { congress: raw == null ? null : Number(raw), dots };
   },
   ["getParticipationStrip"],
-  { revalidate: 3600, tags: ["votes"] },
+  { revalidate: 3600, tags: ["votes", "members"] },
 );
 
 // ---------------------------------------------------------------------------
@@ -6461,7 +6461,7 @@ async function queryAbsenceWatch(): Promise<AbsenceWatch> {
 
 const absenceWatchCached = unstable_cache(queryAbsenceWatch, ["getAbsenceWatch"], {
   revalidate: 3600,
-  tags: ["votes", "palestine"],
+  tags: ["votes", "palestine", "members"],
 });
 
 // The degradation guard sits OUTSIDE the cache boundary, deliberately (HO 598):
@@ -7180,7 +7180,7 @@ const getNewsMemberRailCountsCached = unstable_cache(
     return { rows, total: rows.length };
   },
   ["newsMemberRail"],
-  { revalidate: 3600, tags: ["member-news"] },
+  { revalidate: 3600, tags: ["member-news", "members"] },
 );
 
 // try/catch → null hides ONLY this group (the topic group + feed still render) —
@@ -7577,7 +7577,7 @@ export const getFeedBills = unstable_cache(
   // expiry land a cold COUNT+SELECT inside a user request. Mirrors /members
   // (getMembersRanked). The HO 279 index makes the cold COUNT sub-second anyway;
   // this keeps the slow path out of requests even if the feed regrows.
-  { revalidate: 86400, tags: ["bills", "news-breaking"] },
+  { revalidate: 86400, tags: ["bills", "news-breaking", "members"] },
 );
 
 export type FeedCount = {
@@ -7741,7 +7741,7 @@ export const getStaleBills = unstable_cache(
     return rs.rows.map(rowToFeedBill);
   },
   ["getStaleBills"],
-  { revalidate: 3600, tags: ["bills", "news-breaking"] },
+  { revalidate: 3600, tags: ["bills", "news-breaking", "members"] },
 );
 
 // HO 828 — /stale's footer count: the stalled committee bills its link opens,
@@ -8195,7 +8195,7 @@ export const getCommitteeRoster = unstable_cache(
   },
   ["getCommitteeRoster"],
   // HO 535: +"votes" — the MISSED sort reads member_votes (see getMembersRanked).
-  { revalidate: 86400, tags: ["committees", "bills", "votes", "palestine"] },
+  { revalidate: 86400, tags: ["committees", "bills", "votes", "palestine", "members"] },
 );
 
 // HO 335: type SponsorPassRate + getSponsorsRanked + getSponsorPassRates deleted
@@ -8429,7 +8429,7 @@ export const getStageChanges = unstable_cache(
     }));
   },
   ["getStageChanges"],
-  { revalidate: 3600, tags: ["bills", "news-breaking"] },
+  { revalidate: 3600, tags: ["bills", "news-breaking", "members"] },
 );
 
 export const getStageChangesCount = unstable_cache(
@@ -10020,7 +10020,7 @@ export const getChamberParticipationContext = unstable_cache(
     return { house: build(byChamber.house!), senate: build(byChamber.senate!) };
   },
   ["getChamberParticipationContext"],
-  { revalidate: 3600, tags: ["votes"] },
+  { revalidate: 3600, tags: ["votes", "members"] },
 );
 
 // ---------------------------------------------------------------------------
@@ -10578,7 +10578,7 @@ export const getCommitteeMembers = unstable_cache(
     }));
   },
   ["committee-members"],
-  { tags: ["committees"], revalidate: 3600 },
+  { tags: ["committees", "members"], revalidate: 3600 },
 );
 
 // "Most active recently" — committees ranked by distinct bills with at least
@@ -11173,7 +11173,7 @@ export const getBillCosponsors = unstable_cache(
     }));
   },
   ["bill-cosponsors"],
-  { tags: ["bill-rosters"], revalidate: 3600 },
+  { tags: ["bill-rosters", "members"], revalidate: 3600 },
 );
 
 export type BillRelatedQueryRow = {
