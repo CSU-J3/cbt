@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { CLUSTER_PATTERNS, classifyCluster } from "../lib/cluster-patterns";
 import { getDb } from "../lib/db";
 
@@ -14,30 +15,6 @@ async function fetchRows(): Promise<Row[]> {
     title: r.title as string,
     bill_type: r.bill_type as string,
   }));
-}
-
-async function revalidateBillsCache(): Promise<void> {
-  const url = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  if (!url || !secret) {
-    console.log(
-      "\nskipping cache revalidation: set REVALIDATE_URL and CRON_SECRET to auto-invalidate.",
-    );
-    return;
-  }
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${secret}` },
-    });
-    if (!res.ok) {
-      console.warn(`revalidate POST ${url} -> ${res.status}: ${await res.text()}`);
-      return;
-    }
-    console.log(`revalidated bills cache via ${url}`);
-  } catch (err) {
-    console.warn(`revalidate failed: ${(err as Error).message}`);
-  }
 }
 
 async function main() {
@@ -70,7 +47,7 @@ async function main() {
   for (const p of CLUSTER_PATTERNS) {
     console.log(`  ${p.id}: ${counts.get(p.id) ?? 0}`);
   }
-  await revalidateBillsCache();
+  await flushTagRemote("bills");
 }
 
 main().catch((err) => {

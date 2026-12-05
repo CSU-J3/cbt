@@ -2,6 +2,7 @@ import "dotenv/config";
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { CLASSIFIER_MODEL, classifyCeremonial } from "../lib/classify-ceremonial";
 import { getDb } from "../lib/db";
 import { redactSecrets } from "../lib/redact";
@@ -292,62 +293,16 @@ async function runWithConcurrency(
   await Promise.all(workers);
 }
 
-async function revalidateBillsCache(): Promise<void> {
-  const url = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  if (!url || !secret) {
-    console.log(
-      "\nskipping cache revalidation: set REVALIDATE_URL (e.g. https://<deploy>/api/revalidate) and CRON_SECRET to auto-invalidate.",
-    );
-    return;
-  }
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${secret}` },
-    });
-    if (!res.ok) {
-      console.warn(`revalidate POST ${url} -> ${res.status}: ${await res.text()}`);
-      return;
-    }
-    console.log(`revalidated bills cache via ${url}`);
-  } catch (err) {
-    console.warn(`revalidate failed: ${(err as Error).message}`);
-  }
-}
-
-// HO 800: the same POST for a labelled run, which names the URL by its env name
-// and records the response (status and body, or the failure's code) in the log.
+// HO 800: the same POST for a labelled run, recorded in the log. HO 844: it goes
+// through flushTagRemote, whose line (the status, or the failure's name and cause
+// code) reaches the terminal and the log; the response body isn't kept.
 async function revalidateLabelled(log: RunLog): Promise<void> {
-  const url = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  let line: string;
-  if (!url || !secret) {
-    line = "revalidate: skipped, REVALIDATE_URL or CRON_SECRET unset";
-  } else {
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}` },
-      });
-      // Scrubbed before it's cut, so the cut can't leave a fragment no pass matches.
-      const body = scrub(await res.text()).slice(0, 300);
-      line = `revalidate POST $REVALIDATE_URL -> ${res.status}: ${body}`;
-    } catch (err) {
-      // The code (ECONNREFUSED, ENOTFOUND) and not the cause's message, which
-      // names the address; a cause with no code (fetch's "bad port") is named.
-      const cause = (err as { cause?: { code?: unknown; message?: unknown } }).cause;
-      const why =
-        typeof cause?.code === "string"
-          ? cause.code
-          : typeof cause?.message === "string"
-            ? cause.message
-            : "no cause";
-      line = `revalidate POST $REVALIDATE_URL failed: ${(err as Error).message} (${why})`;
-    }
-  }
-  say.log(`\n${line}`);
-  log.line(`# ${line} · ${new Date().toISOString()}`);
+  await flushTagRemote("bills", {
+    log: (line) => {
+      say.log(`\n${line}`);
+      log.line(`# ${line} · ${new Date().toISOString()}`);
+    },
+  });
 }
 
 async function main() {
@@ -392,7 +347,7 @@ async function main() {
     return;
   }
   if (log) await revalidateLabelled(log);
-  else await revalidateBillsCache();
+  else await flushTagRemote("bills");
 }
 
 main().catch((err) => {

@@ -1,7 +1,7 @@
 // HO 843 — a CLI script's flush of one cache tag on the deployed app. A script
 // runs outside the Next runtime, so it can't call expireTag; it POSTs the
-// deployed /api/revalidate route instead, the way sync-race-ratings.ts'
-// flushTag and sync-fec.ts' member-fundraising flush do.
+// deployed /api/revalidate route instead, as sync-race-ratings.ts' flushTag
+// and sync-fec.ts' member-fundraising flush did by hand until HO 844.
 //
 //   - REVALIDATE_URL and CRON_SECRET both set: one `POST ${REVALIDATE_URL}?tag=<tag>`
 //     (the tag URL-encoded) with `Authorization: Bearer <secret>`, logged as
@@ -16,7 +16,9 @@
 // `sent` says whether the POST was made (one that threw counts as made);
 // `status` is its HTTP status, null when none was made or it threw.
 //
-// Its caller is `sync:members` (scripts/sync-members.ts), after its writes.
+// Its callers are every script that flushes: `sync:members` after its writes
+// (HO 843), and since HO 844 the seven that posted the route by hand.
+// scripts/check-rollover.ts case 15 holds every script to it.
 export type FlushRemoteOptions = {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;

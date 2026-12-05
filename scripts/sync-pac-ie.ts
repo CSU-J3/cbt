@@ -21,6 +21,7 @@
 // STEP 1 decision, and answering it with a real sync would destroy the before
 // side of that diff.
 import "dotenv/config";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { getDb } from "../lib/db";
 import { type FecScheduleERow, fetchScheduleE, logResolvedFecKey } from "../lib/fec";
 import { PAC_IE_CYCLE, UDP_COMMITTEE_ID, UDP_SPENDER } from "../lib/pac-ie";
@@ -179,25 +180,12 @@ async function main(): Promise<void> {
 
   // Flush the race-surface reads (getPacIeSpending rides the `races` tag). CLI
   // scripts can't revalidateTag the Next runtime directly, so POST the deployed
-  // /api/revalidate route (same pattern as sync:fec). Soft-fail when unset.
-  const revalidateUrl = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
+  // /api/revalidate route through flushTagRemote (lib/cache/flush-remote.ts,
+  // HO 844), which soft-fails when unset.
   if (dryRun) {
     console.log("\nDRY RUN — nothing written, `races` tag not flushed.");
-  } else if (revalidateUrl && secret) {
-    try {
-      await fetch(`${revalidateUrl}?tag=races`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}` },
-      });
-      console.log("Flushed `races` cache tag.");
-    } catch (e) {
-      console.warn("Revalidate POST failed (non-fatal):", e);
-    }
   } else {
-    console.log(
-      "REVALIDATE_URL / CRON_SECRET not set — flush the `races` tag manually.",
-    );
+    await flushTagRemote("races");
   }
 }
 

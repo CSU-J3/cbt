@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { createClient } from "@libsql/client";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 
 // A dedicated UNBOUNDED client (not lib/db's getDb). getDb wraps every request
 // in a 10s AbortSignal.timeout (HO 238) sized for co-located Vercel egress;
@@ -118,23 +119,7 @@ async function main() {
   }
   console.log(`\nUpdated ${updates.length} rows.`);
 
-  const revalidateUrl = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  if (revalidateUrl && secret) {
-    try {
-      await fetch(`${revalidateUrl}?tag=reports`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}` },
-      });
-      console.log("Flushed `reports` cache tag.");
-    } catch (e) {
-      console.warn("Revalidate POST failed (non-fatal):", e);
-    }
-  } else {
-    console.log(
-      "REVALIDATE_URL / CRON_SECRET not set — flush the `reports` tag manually.",
-    );
-  }
+  await flushTagRemote("reports");
 }
 
 main().catch((err) => {

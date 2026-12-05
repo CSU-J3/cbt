@@ -29,6 +29,7 @@
 //   npx tsx scripts/reconcile-cosponsor-count-677.ts            # dry run
 //   npx tsx scripts/reconcile-cosponsor-count-677.ts --write
 import "dotenv/config";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { getDb } from "../lib/db";
 
 const WRITE = process.argv.includes("--write");
@@ -127,25 +128,15 @@ async function main() {
   // on the first real run — REVALIDATE_URL points at localhost:3000 and no server
   // was up — producing a stack trace after a fully successful reconcile, which
   // is the "unclear whether it landed" failure the Gates rule is about, inverted:
-  // the write landed and the exit code said otherwise.
-  const url = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  if (url && secret) {
-    try {
-      const res = await fetch(`${url}?tag=bills`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}` },
-      });
-      console.log(`\nrevalidate bills -> ${res.status} ${await res.text()}`);
-    } catch (e) {
-      console.log(
-        `\nrevalidate bills FAILED (${e instanceof Error ? e.message : String(e)}) — ` +
-          `the writes above are committed and read back; flush the \`bills\` tag ` +
-          `separately or the corrected column stays invisible until the next flush.`,
-      );
-    }
-  } else {
-    console.log("\nREVALIDATE_URL / CRON_SECRET not set — flush the `bills` tag manually.");
+  // the write landed and the exit code said otherwise. flushTagRemote holds that
+  // guard now (it catches the throw), and the warning below prints for every
+  // answer outside 2xx, a POST never sent or never answered included (HO 844).
+  const flush = await flushTagRemote("bills");
+  if (flush.status === null || flush.status < 200 || flush.status > 299) {
+    console.log(
+      "The writes above are committed and read back; flush the `bills` tag " +
+        "separately or the corrected column stays invisible until the next flush.",
+    );
   }
 }
 

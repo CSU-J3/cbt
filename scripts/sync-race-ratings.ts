@@ -23,6 +23,7 @@
 // A failed leg still exits 1 with the sync's message, after the flush.
 import "dotenv/config";
 import { readFileSync } from "node:fs";
+import { flushTagRemote } from "../lib/cache/flush-remote";
 import { fileScrapeRun, parseSupplementCsv, type Supplement } from "../lib/race-ratings-scrape";
 import {
   RaceRatingsSyncError,
@@ -65,24 +66,6 @@ function report(result: RaceRatingsSyncResult) {
   }
 }
 
-async function flushTag() {
-  const revalidateUrl = process.env.REVALIDATE_URL;
-  const secret = process.env.CRON_SECRET;
-  if (revalidateUrl && secret) {
-    try {
-      const res = await fetch(`${revalidateUrl}?tag=race-ratings`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${secret}` },
-      });
-      console.log(`Flush of \`race-ratings\`: ${res.status}${res.ok ? "" : " (not flushed)"}`);
-    } catch (e) {
-      console.warn("Revalidate POST failed (non-fatal):", e);
-    }
-  } else {
-    console.log("REVALIDATE_URL / CRON_SECRET not set — flush the `race-ratings` tag manually.");
-  }
-}
-
 async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
   // Before anything else: each supplement's own checks, a board's counts among them.
@@ -106,7 +89,7 @@ async function main(): Promise<number> {
   report(result);
   if (args.flush) {
     const wrote = Object.entries(result).filter(([, leg]) => leg.ok && leg.stats.upserted + leg.stats.deleted > 0);
-    if (wrote.length) await flushTag();
+    if (wrote.length) await flushTagRemote("race-ratings");
     else console.log("No leg wrote, so there is nothing to flush.");
   }
   if (failure) {
