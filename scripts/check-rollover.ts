@@ -77,6 +77,24 @@
 //      through a name bound to process.env) or fetches a URL naming
 //      api/revalidate (inline or in a same-file const), the seven that did
 //      now call flushTagRemote, and every script that calls it imports it.
+// HO 845 added:
+//  16. a Congress.gov read rides out a slow or failing answer inside the
+//      deadline: fetchCongressJson (lib/congress-fetch.ts), on real timers at
+//      small caps against a stub fetch whose stall waits on the request's own
+//      signal (a real TimeoutError), answers on attempt 2 after a stall or a
+//      503 and on attempt 3 after a 502 and a 520, throws a 404 after one
+//      request, keeps a 429's re-requests inside one attempt, throws after
+//      three stalls naming three TimeoutError outcomes and no URL or key,
+//      clamps a retry to the deadline and starts none it can't fit; its
+//      constants read [15000, 30000, 30000], [2000, 5000] and 5000, and
+//      nominations' 45 s budget fits two attempts, the second capped at 28 s;
+//  17. both walks read Congress.gov through fetchCongressJson, and both tails
+//      list first: the TypeScript parser finds each walk's list request on
+//      it (and no fetchJson(listUrl(…))), the amendments tail's detail
+//      request on it under stopOnDetailError and the current Congress's on
+//      fetchJson, the tail's walk(t.congress, …) before walk(congress,
+//      frontier, cur) in both syncs, and each route's chronicErr naming the
+//      retries and the tail's error.
 //
 // THE CONTROLS (HO 838, guard 5: a clock-set case proves a boundary only if
 // the old code fails it). Each case is also run against the code it replaces,
@@ -95,7 +113,13 @@
 // no flush; and (HO 844) case 13's three new checks against the same no-flush
 // stub, case 14 against a copy of lib/queries.ts with `members` taken back out
 // of the 29 readers' arrays (the copy must name exactly those 29), and case 15
-// against `56eae70`'s count of seven scripts reading process.env.REVALIDATE_URL.
+// against `56eae70`'s count of seven scripts reading process.env.REVALIDATE_URL;
+// and (HO 845) case 16 against a copy of 4c56c68's fetchJson
+// (lib/amendments-sync.ts:165-181) at the case's first cap, one attempt, and
+// case 17 against seven plants in 4c56c68's shape, each its own input: a bare
+// fetchJson(listUrl(…)) in each walk, the tail's detail on fetchJson, the
+// tail's walk after the current one in each sync, and each route's parts
+// without the two (the parser must flag every plant).
 // The check is red unless every case
 // holds on the code AND fails on its old counterpart, so a control that stops
 // firing turns CI red too.
@@ -106,6 +130,13 @@ import path from "node:path";
 import { createClient } from "@libsql/client";
 import ts from "typescript";
 import { amendmentsTail } from "../lib/amendments-sync";
+import {
+  CONGRESS_BACKOFF_MS,
+  CONGRESS_CAPS_MS,
+  CONGRESS_MIN_ATTEMPT_MS,
+  congressAttemptCap,
+  fetchCongressJson,
+} from "../lib/congress-fetch";
 import { flushTagRemote, type FlushRemoteOptions } from "../lib/cache/flush-remote";
 import { REVALIDATE_TAGS } from "../lib/cache/revalidate-tags";
 import {
@@ -128,6 +159,7 @@ import {
 import { houseNextElection, houseTermEnd, houseTermEndForState } from "../lib/derive-term";
 import { daysToElection } from "../lib/format";
 import { ldaAlreadyStored, ldaPostedAfter } from "../lib/lda-sync";
+import { fetchError } from "../lib/redact";
 
 const at = (iso: string) => new Date(iso);
 const show = (v: unknown) => (v === undefined ? "undefined" : JSON.stringify(v));
@@ -856,6 +888,361 @@ function withoutMembersTag(file: string, text: string, names: Set<string>): stri
   checks.push({ what: "the scanner reads globalThis.fetch", want: true, got: globalFetch, old: globalFetch });
   checks.push({ what: "the scope takes scripts/, leaves scripts/diagnostic/, and reads .mjs", want: [true, false, true], got: scope, old: scope });
   cases.push({ name: "15. no script posts /api/revalidate by hand: every flush goes through flushTagRemote", checks });
+}
+
+// ── The old code HO 845 replaced, from 4c56c68 ──────────────────────────────
+// lib/amendments-sync.ts:165-181 (nominations' :113-129 the same): one attempt
+// under a 15 s abort, a 429 re-requested after 2, 4 and 6 s, any other non-2xx
+// thrown. Copied with its fetch, its abort and its 429 waits as arguments (and
+// its 429 log line dropped), so case 16 runs it at the case's first cap.
+async function oldFetchJson<T>(url: string, fetchImpl: typeof fetch, capMs: number, throttleMs: readonly number[], attempt = 0): Promise<T> {
+  const res = await fetchImpl(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(capMs) });
+  const wait = throttleMs[attempt];
+  if (res.status === 429 && attempt < 3 && wait !== undefined) {
+    await new Promise((r) => setTimeout(r, wait));
+    return oldFetchJson<T>(url, fetchImpl, capMs, throttleMs, attempt + 1);
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    throw fetchError(url, res.status, body);
+  }
+  return (await res.json()) as T;
+}
+// Case 17's controls: the four shapes at 4c56c68, each its own input. The
+// statements are copied from lib/amendments-sync.ts:331-413,
+// lib/nominations-sync.ts:262-322 and the two routes' parts (:115-122, :71-75),
+// inside the function each sat in.
+const OLD_AMENDMENTS_LIST = `export async function syncAmendments() {
+  const walk = async (listCongress: number, from: string, acc: WalkCounts, stopOnDetailError = false): Promise<void> => {
+    let page: ListResponse;
+    try {
+      page = await fetchJson<ListResponse>(listUrl(listCongress, from, offset, apiKey));
+    } catch (e) {
+      await flush();
+      throw e;
+    }
+  };
+}`;
+const OLD_NOMINATIONS_LIST = `export async function syncNominations() {
+  const walk = async (listCongress: number, from: string, acc: WalkCounts): Promise<void> => {
+    let page: ListResponse;
+    try {
+      page = await fetchJson<ListResponse>(listUrl(listCongress, from, offset, apiKey));
+    } catch (e) {
+      if ((e as Error).message.includes("429")) throttled429++;
+      await flush();
+      throw e;
+    }
+  };
+}`;
+const OLD_AMENDMENTS_DETAIL = `export async function syncAmendments() {
+  const walk = async (listCongress: number, from: string, acc: WalkCounts, stopOnDetailError = false): Promise<void> => {
+    let detail: AmendmentDetail | undefined;
+    try {
+      detail = (await fetchJson<{ amendment?: AmendmentDetail }>(detailUrl(it.congress, it.type, it.number, apiKey)))
+        .amendment;
+    } catch (e) {
+      acc.detailErrors++;
+    }
+  };
+}`;
+const OLD_AMENDMENTS_ORDER = `export async function syncAmendments() {
+  const walk = async (listCongress: number, from: string, acc: WalkCounts, stopOnDetailError = false): Promise<void> => {};
+  const cur = fresh();
+  await walk(congress, frontier, cur);
+  const t = amendmentsTail(now);
+  if (t) {
+    try {
+      await walk(t.congress, tailFrontier, acc, true);
+    } catch (e) {}
+  }
+}`;
+const OLD_NOMINATIONS_ORDER = `export async function syncNominations() {
+  const walk = async (listCongress: number, from: string, acc: WalkCounts): Promise<void> => {};
+  const cur: WalkCounts = { upserted: 0, listPages: 0, deadlineHit: false, apiTotal: -1 };
+  await walk(congress, frontier, cur);
+  const t = previousCongressTail(now, 7);
+  if (t) {
+    try {
+      await walk(t.congress, tailFrontier, acc);
+    } catch (e) {}
+  }
+}`;
+const OLD_AMENDMENTS_PARTS = `async function handle() {
+  const parts: string[] = [];
+  if (r.detailErrors > 0) parts.push(\`amendments detail errors: \${r.detailErrors}\`);
+  if (r.deadlineHit) parts.push(\`deadline hit (resumes from DB frontier next run)\`);
+  if (senateMat && senateMat.unmatchedQuestions > 0)
+    parts.push(\`senate amendment-vote unmatched questions: \${senateMat.unmatchedQuestions}\`);
+  if (senateErr) parts.push(senateErr);
+  if (walk && walk.fetchErrors > 0) parts.push(\`amendment-vote walk fetch errors: \${walk.fetchErrors}\`);
+  if (walkErr) parts.push(walkErr);
+}`;
+const OLD_NOMINATIONS_PARTS = `async function handle() {
+  const parts: string[] = [];
+  if (r.deadlineHit) parts.push(\`deadline hit (resumes from DB frontier next run)\`);
+  if (r.dispositionResidual > 0) parts.push(\`disposition residual: \${r.dispositionResidual}\`);
+  if (h.deadlineHit) parts.push(\`hydrate deadline hit (remaining \${h.remaining})\`);
+  if (h.unresolved > 0) parts.push(\`hydrate unresolved: \${h.unresolved}\`);
+}`;
+
+// ── 16. A Congress.gov read rides out a slow or failing answer ──────────────
+// Real timers at small caps. The stub fetch plays one step per request (the
+// last repeats): a status answers at once, and a stall waits on the request's
+// own signal and rejects with its reason, so its abort is a real TimeoutError.
+// AbortSignal.timeout's timer is unref'd, so a stall holds a ref'd one until the
+// abort, as a real request's socket would; without it Node exits mid-await.
+{
+  const checks: Check[] = [];
+  const SMALL = { capsMs: [250, 500, 500], backoffMs: [50, 100], minAttemptMs: 100, throttleMs: [20, 40, 60] } as const;
+  const SLACK_MS = 120;
+  const STUB_KEY = "stub-key-845";
+  const STUB_URL = `https://stub.invalid/v3/amendment/119?offset=0&format=json&api_key=${STUB_KEY}`;
+  type Step = "stall" | number;
+  const scripted = (steps: readonly Step[]) => {
+    const t0 = Date.now();
+    const reqs: Array<{ at: number; end: number | null }> = [];
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const step = steps[Math.min(reqs.length, steps.length - 1)] ?? "stall";
+      const rec = { at: Date.now() - t0, end: null as number | null };
+      reqs.push(rec);
+      const signal = init?.signal;
+      if (step === "stall") {
+        return await new Promise<Response>((_resolve, reject) => {
+          const hold = setInterval(() => {}, 1_000);
+          const fail = () => {
+            clearInterval(hold);
+            rec.end = Date.now() - t0;
+            reject(signal?.reason);
+          };
+          if (!signal) return; // every request here carries one
+          if (signal.aborted) fail();
+          else signal.addEventListener("abort", fail, { once: true });
+        });
+      }
+      rec.end = Date.now() - t0;
+      const body = step === 200 ? JSON.stringify({ amendments: [], pagination: { count: 0 } }) : "stub";
+      return new Response(body, { status: step });
+    }) as typeof fetch;
+    return { fetchImpl, reqs, t0 };
+  };
+  // A throw reads as its HTTP status (fetchError's `-> NNN`), its attempt count (`failed after N`) or its name.
+  const threwAs = (e: unknown) => {
+    const m = (e as Error).message ?? "";
+    const status = /-> (\d{3})/.exec(m);
+    const after = /failed after (\d+) attempts?/.exec(m);
+    return status ? `HTTP ${status[1]}` : after ? `failed after ${after[1]}` : (e as Error).name;
+  };
+  type Summary = { result: "data" | "threw"; attempts?: number; threw?: string; requests: number };
+  const lines: string[] = [];
+  const quiet = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const [warn, log] = [console.warn, console.log];
+    console.warn = (...a: unknown[]) => void lines.push(a.map(String).join(" "));
+    console.log = console.warn;
+    try {
+      return await fn();
+    } finally {
+      [console.warn, console.log] = [warn, log];
+    }
+  };
+  const runNew = (steps: readonly Step[], deadlineMs?: number) =>
+    quiet(async () => {
+      const s = scripted(steps);
+      try {
+        const r = await fetchCongressJson(STUB_URL, { label: "case 16", ...SMALL, fetchImpl: s.fetchImpl, deadlineMs: deadlineMs === undefined ? undefined : s.t0 + deadlineMs });
+        return { sum: { result: "data", attempts: r.attempts, requests: s.reqs.length } as Summary, err: null as unknown, s };
+      } catch (e) {
+        return { sum: { result: "threw", threw: threwAs(e), requests: s.reqs.length } as Summary, err: e, s };
+      }
+    });
+  const runOld = (steps: readonly Step[]) =>
+    quiet(async () => {
+      const s = scripted(steps);
+      try {
+        await oldFetchJson(STUB_URL, s.fetchImpl, SMALL.capsMs[0], SMALL.throttleMs);
+        return { sum: { result: "data", attempts: 1, requests: s.reqs.length } as Summary, err: null as unknown, s };
+      } catch (e) {
+        return { sum: { result: "threw", threw: threwAs(e), requests: s.reqs.length } as Summary, err: e, s };
+      }
+    });
+  for (const [what, steps, want] of [
+    ["1. a stall past the first cap, then a 200, answers on attempt 2", ["stall", 200], { result: "data", attempts: 2, requests: 2 }],
+    ["2. a 503, then a 200, answers on attempt 2", [503, 200], { result: "data", attempts: 2, requests: 2 }],
+    ["3. a 502, a 520 and a 200 answer on attempt 3", [502, 520, 200], { result: "data", attempts: 3, requests: 3 }],
+    ["4. a 404 throws after one request", [404], { result: "threw", threw: "HTTP 404", requests: 1 }],
+    ["5. a 429, a 429 and a 200 answer inside one attempt", [429, 429, 200], { result: "data", attempts: 1, requests: 3 }],
+  ] as const) {
+    checks.push({ what, want, got: (await runNew(steps)).sum, old: (await runOld(steps)).sum });
+  }
+  // 6. Every attempt stalls: the message names three TimeoutError outcomes and neither the URL nor the key.
+  const allFail = (r: Awaited<ReturnType<typeof runNew>>) => {
+    const m = r.err ? (r.err as Error).message : "";
+    return { ...r.sum, timeouts: (m.match(/TimeoutError after/g) ?? []).length, urlFree: !m.includes("stub.invalid") && !m.includes(STUB_KEY) };
+  };
+  const stallNew = await runNew(["stall"]);
+  checks.push({
+    what: "6. a stall on every attempt throws after three requests, naming three TimeoutError outcomes and no URL or key",
+    want: { result: "threw", threw: "failed after 3", requests: 3, timeouts: 3, urlFree: true },
+    got: allFail(stallNew),
+    old: allFail(await runOld(["stall"])),
+  });
+  // 7. A deadline 600 ms on: attempt 1 times out at 250, attempt 2 starts at ~300 with ~300 left (its planned
+  // cap 500), and a third would need 100 of backoff and 100 of time after it.
+  const DEADLINE = 600;
+  const clamp = (r: Awaited<ReturnType<typeof runNew>>) => {
+    const second = r.s.reqs[1];
+    const last = r.s.reqs[r.s.reqs.length - 1];
+    // Clamped, it ends at the deadline; at its planned 500 it would end near 800.
+    const secondClamped = !!second && second.end !== null && Math.abs(second.end - DEADLINE) <= SLACK_MS;
+    return { requests: r.s.reqs.length, secondClamped, insideDeadline: !!last && last.end !== null && last.end <= DEADLINE + SLACK_MS };
+  };
+  const clampNew = await runNew(["stall"], DEADLINE);
+  checks.push({
+    what: `7. a deadline ${DEADLINE} ms on clamps attempt 2's cap to the time left and starts no third (slack ${SLACK_MS} ms)`,
+    want: { requests: 2, secondClamped: true, insideDeadline: true },
+    got: clamp(clampNew),
+    old: clamp(await runOld(["stall"])),
+  });
+  // 8. The constants, and the attempts each budget fits when every attempt runs to its cap. The budgets are read
+  // from the routes' SYNC_BUDGET_MS.
+  const budgetOf = (route: string) => {
+    const m = /const SYNC_BUDGET_MS = ([\d_]+);/.exec(readFileSync(route, "utf8"));
+    return m && m[1] ? Number(m[1].replace(/_/g, "")) : Number.NaN;
+  };
+  const worstCase = (budgetMs: number | undefined) => {
+    const caps: number[] = [];
+    let now = 0;
+    for (let i = 0; ; i++) {
+      const cap = congressAttemptCap(i, now, { deadlineMs: budgetMs });
+      if (cap === null) break;
+      now += (i > 0 ? (CONGRESS_BACKOFF_MS[i - 1] ?? 0) : 0) + cap;
+      caps.push(cap);
+    }
+    return caps;
+  };
+  checks.push({
+    what: "8. the constants: each attempt's cap, the backoffs and the least time a retry needs",
+    want: { caps: [15000, 30000, 30000], backoff: [2000, 5000], minAttempt: 5000 },
+    got: { caps: CONGRESS_CAPS_MS, backoff: CONGRESS_BACKOFF_MS, minAttempt: CONGRESS_MIN_ATTEMPT_MS },
+    old: { caps: [15000], backoff: [], minAttempt: null },
+  });
+  const nominationsBudget = budgetOf("app/api/cron/nominations/route.ts");
+  const amendmentsBudget = budgetOf("app/api/cron/amendments/route.ts");
+  checks.push({
+    what: `8. the attempts' caps when every one stalls: nominations' ${nominationsBudget} ms budget, amendments' ${amendmentsBudget} ms, and no deadline (the CLI)`,
+    want: { nominations: [15000, 28000], amendments: [15000, 30000, 30000], none: [15000, 30000, 30000] },
+    got: { nominations: worstCase(nominationsBudget), amendments: worstCase(amendmentsBudget), none: worstCase(undefined) },
+    old: { nominations: [15000], amendments: [15000], none: [15000] },
+  });
+  const leaky = lines.filter((l) => l.includes("stub.invalid") || l.includes(STUB_KEY));
+  checks.push({ what: `no log line names the URL or the key (${lines.length} lines)`, want: [], got: leaky, old: leaky });
+  cases.push({ name: "16. a Congress.gov read rides out a slow or failing answer inside the deadline", checks });
+}
+
+// ── 17. Both walks read through fetchCongressJson, and both tails list first ─
+{
+  const checks: Check[] = [];
+  const calleeName = (c: ts.CallExpression) => {
+    const x = c.expression;
+    return ts.isIdentifier(x) ? x.text : ts.isPropertyAccessExpression(x) ? x.name.text : x.getText();
+  };
+  const callsIn = (node: ts.Node) => {
+    const out: ts.CallExpression[] = [];
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n)) out.push(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    return out;
+  };
+  // The sync function, and the `walk` arrow inside it.
+  const syncParts = (file: string, text: string, fn: string) => {
+    const sf = parseText(file, text);
+    const decl = sf.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === fn);
+    let walk: ts.ArrowFunction | undefined;
+    const visit = (n: ts.Node) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === "walk" && n.initializer && ts.isArrowFunction(n.initializer)) walk = n.initializer;
+      ts.forEachChild(n, visit);
+    };
+    if (decl) visit(decl);
+    return { decl, walk };
+  };
+  const firstArgCalls = (c: ts.CallExpression, name: string) => {
+    const a = c.arguments[0];
+    return !!a && ts.isCallExpression(a) && ts.isIdentifier(a.expression) && a.expression.text === name;
+  };
+  // 1. Every list request in the walk calls fetchCongressJson.
+  const listFindings = (file: string, text: string, fn: string) => {
+    const { walk } = syncParts(file, text, fn);
+    if (!walk) return [`${fn}: no walk`];
+    const lists = callsIn(walk).filter((c) => firstArgCalls(c, "listUrl"));
+    if (!lists.length) return [`${fn}: the walk makes no list request`];
+    return lists.filter((c) => calleeName(c) !== "fetchCongressJson").map((c) => `${fn}: the walk's list request calls ${calleeName(c)}`);
+  };
+  // 2. Under stopOnDetailError the detail request calls fetchCongressJson; outside it, fetchJson.
+  const branchOf = (call: ts.Node, stop: ts.Node): "tail" | "current" | "both" => {
+    for (let n: ts.Node = call; n.parent && n !== stop; n = n.parent) {
+      const p = n.parent;
+      if (ts.isIfStatement(p) && ts.isIdentifier(p.expression) && p.expression.text === "stopOnDetailError") return p.thenStatement === n ? "tail" : p.elseStatement === n ? "current" : "both";
+      if (ts.isConditionalExpression(p) && ts.isIdentifier(p.condition) && p.condition.text === "stopOnDetailError") return p.whenTrue === n ? "tail" : p.whenFalse === n ? "current" : "both";
+    }
+    return "both";
+  };
+  const detailFindings = (file: string, text: string) => {
+    const { walk } = syncParts(file, text, "syncAmendments");
+    if (!walk) return ["syncAmendments: no walk"];
+    const details = callsIn(walk).filter((c) => firstArgCalls(c, "detailUrl")).map((c) => ({ name: calleeName(c), branch: branchOf(c, walk) }));
+    const out: string[] = [];
+    const tail = details.filter((d) => d.branch !== "current");
+    const current = details.filter((d) => d.branch !== "tail");
+    if (!tail.length || tail.some((d) => d.name !== "fetchCongressJson")) out.push(`the tail's detail request calls ${tail.map((d) => d.name).join(", ") || "nothing"}`);
+    if (!current.length || current.some((d) => d.name !== "fetchJson")) out.push(`the current Congress's detail request calls ${current.map((d) => d.name).join(", ") || "nothing"}`);
+    return out;
+  };
+  // 3. The tail's walk(t.congress, …) comes before walk(congress, frontier, cur), both outside the walk itself.
+  const orderFindings = (file: string, text: string, fn: string) => {
+    const { decl, walk } = syncParts(file, text, fn);
+    if (!decl || !walk) return [`${fn}: no function or no walk`];
+    const calls = callsIn(decl).filter((c) => calleeName(c) === "walk" && !(c.pos >= walk.pos && c.end <= walk.end));
+    const tail = calls.find((c) => c.arguments[0]?.getText() === "t.congress");
+    const cur = calls.find((c) => c.arguments[0]?.getText() === "congress");
+    if (!tail || !cur) return [`${fn}: ${tail ? "" : "no tail walk "}${cur ? "" : "no current walk"}`.trim()];
+    return tail.pos < cur.pos ? [] : [`${fn}: the tail's walk comes after the current one`];
+  };
+  // 4. The route's chronicErr parts name the retries and the tail's error.
+  const partsFindings = (file: string, text: string) => {
+    const sf = parseText(file, text);
+    const pushes = callsIn(sf).filter((c) => ts.isPropertyAccessExpression(c.expression) && c.expression.name.text === "push" && c.expression.expression.getText() === "parts");
+    const names = (n: ts.Node, test: (p: ts.PropertyAccessExpression) => boolean) => {
+      let hit = false;
+      const visit = (x: ts.Node) => {
+        if (ts.isPropertyAccessExpression(x) && test(x)) hit = true;
+        ts.forEachChild(x, visit);
+      };
+      visit(n);
+      return hit;
+    };
+    const retries = pushes.some((c) => c.getText().includes("Congress.gov retries") && names(c, (p) => p.name.text === "retries"));
+    const tailError = pushes.some((c) => names(c, (p) => p.name.text === "error" && ts.isPropertyAccessExpression(p.expression) && p.expression.name.text === "tail"));
+    return [...(retries ? [] : ["no part names the retries"]), ...(tailError ? [] : ["no part names the tail's error"])];
+  };
+  const AM = "lib/amendments-sync.ts";
+  const NOM = "lib/nominations-sync.ts";
+  const AM_ROUTE = "app/api/cron/amendments/route.ts";
+  const NOM_ROUTE = "app/api/cron/nominations/route.ts";
+  const read = (f: string) => readFileSync(f, "utf8");
+  checks.push({ what: "1. the amendments walk's list request calls fetchCongressJson", want: [], got: listFindings(AM, read(AM), "syncAmendments"), old: listFindings(AM, OLD_AMENDMENTS_LIST, "syncAmendments") });
+  checks.push({ what: "1. the nominations walk's list request calls fetchCongressJson", want: [], got: listFindings(NOM, read(NOM), "syncNominations"), old: listFindings(NOM, OLD_NOMINATIONS_LIST, "syncNominations") });
+  checks.push({ what: "2. the amendments tail's detail request (stopOnDetailError) calls fetchCongressJson, the current Congress's fetchJson", want: [], got: detailFindings(AM, read(AM)), old: detailFindings(AM, OLD_AMENDMENTS_DETAIL) });
+  checks.push({ what: "3. syncAmendments walks the tail before the current Congress", want: [], got: orderFindings(AM, read(AM), "syncAmendments"), old: orderFindings(AM, OLD_AMENDMENTS_ORDER, "syncAmendments") });
+  checks.push({ what: "3. syncNominations walks the tail before the current Congress", want: [], got: orderFindings(NOM, read(NOM), "syncNominations"), old: orderFindings(NOM, OLD_NOMINATIONS_ORDER, "syncNominations") });
+  checks.push({ what: "4. the amendments route's chronicErr names the retries and the tail's error", want: [], got: partsFindings(AM_ROUTE, read(AM_ROUTE)), old: partsFindings(AM_ROUTE, OLD_AMENDMENTS_PARTS) });
+  checks.push({ what: "4. the nominations route's chronicErr names the retries and the tail's error", want: [], got: partsFindings(NOM_ROUTE, read(NOM_ROUTE)), old: partsFindings(NOM_ROUTE, OLD_NOMINATIONS_PARTS) });
+  // The plants are the case's control: each one is flagged, or the case is red.
+  const plants = checks.length;
+  const flagged = checks.filter((k) => Array.isArray(k.old) && k.old.length > 0).length;
+  checks.push({ what: `the parser flags each of the ${plants} plants in 4c56c68's shape`, want: plants, got: flagged, old: flagged });
+  cases.push({ name: "17. both walks read Congress.gov through fetchCongressJson, and both tails list first", checks });
 }
 
 // ── Report ──────────────────────────────────────────────────────────────────
