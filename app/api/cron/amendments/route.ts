@@ -59,7 +59,7 @@ async function handle(request: Request) {
       const r = await syncAmendments({ deadlineMs: routeStart + SYNC_BUDGET_MS });
       console.log(
         `[amendments] mode=${r.mode} upserted=${r.upserted} listPages=${r.listPages} ` +
-          `detailErrors=${r.detailErrors} throttled429=${r.throttled429} deadlineHit=${r.deadlineHit} ` +
+          `detailErrors=${r.detailErrors} throttled429=${r.throttled429} retries=${r.retries} deadlineHit=${r.deadlineHit} ` +
           `frontier=${r.frontier} apiTotal=${r.apiTotal}`,
       );
 
@@ -114,6 +114,8 @@ async function handle(request: Request) {
       // cron_runs.error_message on success rows.
       const parts: string[] = [];
       if (r.detailErrors > 0) parts.push(`amendments detail errors: ${r.detailErrors}`);
+      // HO 845: a slow or failing Congress.gov answer that a later attempt rode out.
+      if (r.retries > 0) parts.push(`Congress.gov retries: ${r.retries}`);
       if (r.deadlineHit) parts.push(`deadline hit (resumes from DB frontier next run)`);
       if (senateMat && senateMat.unmatchedQuestions > 0)
         parts.push(`senate amendment-vote unmatched questions: ${senateMat.unmatchedQuestions}`);

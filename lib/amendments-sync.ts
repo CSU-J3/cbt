@@ -38,6 +38,7 @@
 // only the current Congress, so it would be lost for good. Stopping leaves the frontier
 // at or below it, and the next run lists it again.
 import { getCurrentCongress, previousCongressTail } from "./congress";
+import { congressAttempts, fetchCongressJson } from "./congress-fetch";
 import { getDb } from "./db";
 import { fetchError, redactSecrets } from "./redact";
 
@@ -100,6 +101,8 @@ export interface AmendmentsSyncResult {
   deadlineHit: boolean;
   frontier: string;
   apiTotal: number;
+  // HO 845: Congress.gov attempts past the first across the run, the tail's included.
+  retries: number;
   // HO 840: the previous Congress's tail, present only in its 7-day window.
   tail?: AmendmentsTailResult;
 }
@@ -305,6 +308,8 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
   const ingestedAt = new Date().toISOString();
 
   let throttled429 = 0;
+  // HO 845: Congress.gov attempts past the first (fetchCongressJson), the tail's included.
+  let retries = 0;
 
   const pending: Stmt[] = [];
   // HO 840: a batch leaves the buffer only once it's written, so a tail that throws can count what it wrote.
@@ -337,8 +342,15 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
       }
       let page: ListResponse;
       try {
-        page = await fetchJson<ListResponse>(listUrl(listCongress, from, offset, apiKey));
+        // HO 845: a slow or failing page gets two more attempts inside the deadline (lib/congress-fetch.ts).
+        const got = await fetchCongressJson<ListResponse>(listUrl(listCongress, from, offset, apiKey), {
+          label: `amendments ${listCongress} list offset ${offset}`,
+          deadlineMs,
+        });
+        retries += got.attempts - 1;
+        page = got.data;
       } catch (e) {
+        retries += congressAttempts(e) - 1;
         await flush();
         throw e;
       }
@@ -355,9 +367,21 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
         }
         let detail: AmendmentDetail | undefined;
         try {
-          detail = (await fetchJson<{ amendment?: AmendmentDetail }>(detailUrl(it.congress, it.type, it.number, apiKey)))
-            .amendment;
+          if (stopOnDetailError) {
+            // HO 845: the tail's details ride out a slow answer too, since its first failed detail stops it. The
+            // current Congress's keep one attempt: a detail it skips, --repair recovers.
+            const got = await fetchCongressJson<{ amendment?: AmendmentDetail }>(
+              detailUrl(it.congress, it.type, it.number, apiKey),
+              { label: `amendments ${listCongress} detail ${it.type}/${it.number}`, deadlineMs },
+            );
+            retries += got.attempts - 1;
+            detail = got.data.amendment;
+          } else {
+            detail = (await fetchJson<{ amendment?: AmendmentDetail }>(detailUrl(it.congress, it.type, it.number, apiKey)))
+              .amendment;
+          }
         } catch (e) {
+          retries += congressAttempts(e) - 1;
           acc.detailErrors++;
           if ((e as Error).message.includes("429")) throttled429++;
           console.warn(`[amendments] detail ${it.type}/${it.number} failed: ${(e as Error).message.slice(0, 100)}`);
@@ -437,6 +461,7 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
     deadlineHit: cur.deadlineHit,
     frontier,
     apiTotal: cur.apiTotal,
+    retries,
     ...(tail ? { tail } : {}),
   };
 }

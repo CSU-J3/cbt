@@ -50,7 +50,7 @@ async function handle(request: Request) {
       const r = await syncNominations({ deadlineMs: routeStart + SYNC_BUDGET_MS });
       console.log(
         `[nominations] mode=${r.mode} upserted=${r.upserted} listPages=${r.listPages} ` +
-          `throttled429=${r.throttled429} deadlineHit=${r.deadlineHit} ` +
+          `throttled429=${r.throttled429} retries=${r.retries} deadlineHit=${r.deadlineHit} ` +
           `dispositionResidual=${r.dispositionResidual} frontier=${r.frontier} apiTotal=${r.apiTotal}`,
       );
 
@@ -70,6 +70,8 @@ async function handle(request: Request) {
       // cron_runs.error_message on success rows.
       const parts: string[] = [];
       if (r.deadlineHit) parts.push(`deadline hit (resumes from DB frontier next run)`);
+      // HO 845: a slow or failing Congress.gov answer that a later attempt rode out.
+      if (r.retries > 0) parts.push(`Congress.gov retries: ${r.retries}`);
       if (r.dispositionResidual > 0) parts.push(`disposition residual: ${r.dispositionResidual}`);
       if (h.deadlineHit) parts.push(`hydrate deadline hit (remaining ${h.remaining})`);
       if (h.unresolved > 0) parts.push(`hydrate unresolved: ${h.unresolved}`);

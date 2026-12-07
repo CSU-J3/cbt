@@ -23,6 +23,7 @@
 // detail-only and land with a later detail-hydration HO (which also resolves the
 // part-specific-detail fetch + the civilian committee-referral re-measure).
 import { congressTermDates, getCurrentCongress, previousCongressTail } from "./congress";
+import { congressAttempts, fetchCongressJson } from "./congress-fetch";
 import { getDb } from "./db";
 import { fetchError, redactSecrets } from "./redact";
 
@@ -200,6 +201,8 @@ export interface NominationsSyncResult {
   dispositionResidual: number;
   frontier: string;
   apiTotal: number;
+  // HO 845: Congress.gov attempts past the first across the run, the tail's included.
+  retries: number;
   // HO 839: the previous Congress's tail, present only in its 7-day window.
   tail?: NominationsTailResult;
 }
@@ -245,6 +248,8 @@ export async function syncNominations(opts: SyncNominationsOptions = {}): Promis
   const ingestedAt = new Date().toISOString();
 
   let throttled429 = 0;
+  // HO 845: Congress.gov attempts past the first (fetchCongressJson), the tail's included.
+  let retries = 0;
   let dispositionResidual = 0;
   const residualSamples: string[] = [];
 
@@ -268,8 +273,15 @@ export async function syncNominations(opts: SyncNominationsOptions = {}): Promis
       }
       let page: ListResponse;
       try {
-        page = await fetchJson<ListResponse>(listUrl(listCongress, from, offset, apiKey));
+        // HO 845: a slow or failing page gets two more attempts inside the deadline (lib/congress-fetch.ts).
+        const got = await fetchCongressJson<ListResponse>(listUrl(listCongress, from, offset, apiKey), {
+          label: `nominations ${listCongress} list offset ${offset}`,
+          deadlineMs,
+        });
+        retries += got.attempts - 1;
+        page = got.data;
       } catch (e) {
+        retries += congressAttempts(e) - 1;
         if ((e as Error).message.includes("429")) throttled429++;
         await flush();
         throw e;
@@ -340,6 +352,7 @@ export async function syncNominations(opts: SyncNominationsOptions = {}): Promis
     dispositionResidual,
     frontier,
     apiTotal: cur.apiTotal,
+    retries,
     ...(tail ? { tail } : {}),
   };
 }
