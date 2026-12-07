@@ -26,17 +26,17 @@
 // MAX(update_date) and continues.
 //
 // HO 840: for 7 days after a switch (amendmentsTail), the run also lists the previous
-// Congress, /amendment/{current − 1}, after the current listing and inside the same
-// deadline, from that Congress's own frontier, so a 119th amendment acted on in the
-// session's last days and indexed after Jan 3 is stored. The frontier is per congress
-// (MAX(update_date) WHERE congress = ?), as HO 839 made the nominations sync's: one
-// MAX over the whole table would move with every row the tail writes and skip the
-// current Congress's updates behind it. Today every row is the 119th's, so it reads
-// the value the whole-table form read. The tail's failure doesn't fail the run. The
-// tail stops at its first failed detail fetch: past it, a later item would lift the
-// previous Congress's MAX(update_date) over the failed one, and --repair enumerates
-// only the current Congress, so it would be lost for good. Stopping leaves the frontier
-// at or below it, and the next run lists it again.
+// Congress, /amendment/{current − 1}, before the current listing (HO 845; HO 840 listed
+// it after) and inside the same deadline, from that Congress's own frontier, so a 119th
+// amendment acted on in the session's last days and indexed after Jan 3 is stored. The
+// frontier is per congress (MAX(update_date) WHERE congress = ?), as HO 839 made the
+// nominations sync's: one MAX over the whole table would move with every row the tail
+// writes and skip the current Congress's updates behind it. Today every row is the
+// 119th's, so it reads the value the whole-table form read. The tail's failure doesn't
+// fail the run. The tail stops at its first failed detail fetch: past it, a later item
+// would lift the previous Congress's MAX(update_date) over the failed one, and --repair
+// enumerates only the current Congress, so it would be lost for good. Stopping leaves
+// the frontier at or below it, and the next run lists it again.
 import { getCurrentCongress, previousCongressTail } from "./congress";
 import { congressAttempts, fetchCongressJson } from "./congress-fetch";
 import { getDb } from "./db";
@@ -419,13 +419,13 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
 
   console.log(`[amendments] mode=${backfill ? "backfill" : "incremental"} frontier=${frontier}`);
   const fresh = (): WalkCounts => ({ upserted: 0, listPages: 0, detailErrors: 0, deadlineHit: false, apiTotal: -1, detailStop: null });
-  const cur = fresh();
-  await walk(congress, frontier, cur);
 
-  // HO 840: for 7 days after a switch, the previous Congress too, after the current listing and inside the same
-  // deadline, from its own frontier, stopping at its first failed detail. The frontier read is inside the try too,
-  // so nothing the tail does can fail the run, and it never moves the current Congress's frontier, which is read
-  // per congress.
+  // HO 840: for 7 days after a switch, the previous Congress too, inside the same deadline, from its own frontier,
+  // stopping at its first failed detail. The frontier read is inside the try too, so nothing the tail does can fail
+  // the run, and it never moves the current Congress's frontier, which is read per congress. HO 845: the tail
+  // lists FIRST, where HO 840 listed it after the current Congress. Its last night is the one listing no later
+  // night repeats, and the current Congress lists again from its own frontier the next night, as HO 838 reasoned
+  // for the vote tails (app/api/sync-votes/route.ts).
   let tail: AmendmentsTailResult | undefined;
   const t = amendmentsTail(now);
   if (t) {
@@ -451,6 +451,9 @@ export async function syncAmendments(opts: SyncAmendmentsOptions = {}): Promise<
       };
     }
   }
+
+  const cur = fresh();
+  await walk(congress, frontier, cur);
 
   return {
     mode: backfill ? "backfill" : "incremental",

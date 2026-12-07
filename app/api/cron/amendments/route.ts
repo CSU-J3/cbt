@@ -116,6 +116,8 @@ async function handle(request: Request) {
       if (r.detailErrors > 0) parts.push(`amendments detail errors: ${r.detailErrors}`);
       // HO 845: a slow or failing Congress.gov answer that a later attempt rode out.
       if (r.retries > 0) parts.push(`Congress.gov retries: ${r.retries}`);
+      // HO 845: the tail's failure doesn't fail the run, so the row names it.
+      if (r.tail?.error) parts.push(`tail ${r.tail.congress}: ${r.tail.error}`);
       if (r.deadlineHit) parts.push(`deadline hit (resumes from DB frontier next run)`);
       if (senateMat && senateMat.unmatchedQuestions > 0)
         parts.push(`senate amendment-vote unmatched questions: ${senateMat.unmatchedQuestions}`);

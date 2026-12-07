@@ -315,12 +315,12 @@ export async function syncNominations(opts: SyncNominationsOptions = {}): Promis
   };
 
   console.log(`[nominations] mode=${backfill ? "backfill" : "incremental"} frontier=${frontier}`);
-  const cur: WalkCounts = { upserted: 0, listPages: 0, deadlineHit: false, apiTotal: -1 };
-  await walk(congress, frontier, cur);
 
-  // HO 839 (838-ff-go.md ruling 5): for 7 days after a switch, the previous Congress too, after the current
-  // listing and inside the same deadline, from its own frontier. A nomination returned at sine die, or
-  // confirmed on the last day, lands in the API after Jan 3.
+  // HO 839 (838-ff-go.md ruling 5): for 7 days after a switch, the previous Congress too, inside the same
+  // deadline, from its own frontier. A nomination returned at sine die, or confirmed on the last day, lands in
+  // the API after Jan 3. HO 845: the tail lists FIRST, reversing ruling 5's order. Its last night is the one
+  // listing no later night repeats, and the current Congress lists again from its own frontier the next night,
+  // as HO 838 reasoned for the vote tails (app/api/sync-votes/route.ts).
   let tail: NominationsTailResult | undefined;
   const t = previousCongressTail(now, 7);
   if (t) {
@@ -337,6 +337,9 @@ export async function syncNominations(opts: SyncNominationsOptions = {}): Promis
       tail = { congress: t.congress, frontier: tailFrontier, ...acc, error: redactSecrets((e as Error).message) };
     }
   }
+
+  const cur: WalkCounts = { upserted: 0, listPages: 0, deadlineHit: false, apiTotal: -1 };
+  await walk(congress, frontier, cur);
 
   if (dispositionResidual > 0) {
     console.warn(`[nominations] disposition residual: ${dispositionResidual} rows fell to "received" on non-lead text — sample:`);
