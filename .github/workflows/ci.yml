@@ -107,5 +107,15 @@ jobs:
       - name: Lobbying gap lister
         run: npm run check:lda-gaps
 
+      # HO 846 — the cron watchdog: its three conditions and their thresholds,
+      # one issue per route and kind with the not-planned mute and the write
+      # cap, what reaches GitHub, and the registry beside vercel.json and the
+      # dead-man workflow. Its SQL runs on an in-memory SQLite and its GitHub
+      # client on a stub fetch (no network, no store, no secret), so it rides
+      # the secretless PR path. Each case also runs against its mutants, which
+      # must fail.
+      - name: Cron watchdog
+        run: npm run check:watchdog
+
       - name: Build
         run: npm run build

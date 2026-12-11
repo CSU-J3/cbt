@@ -1,0 +1,26 @@
+# HO 846 — the cron watchdog's dead-man. /api/cron/watchdog opens a GitHub
+# issue for every cron's failure but its own, so this reads /api/health's
+# watchdog entry from outside Vercel every 6 hours and fails on a failed
+# request, a body that isn't JSON, a missing watchdog entry or an unhealthy
+# one. GitHub emails a failed scheduled run to the account that last set its
+# schedule. Node built-ins only: no install and no secret.
+name: watchdog-alive
+
+on:
+  schedule:
+    - cron: '40 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Read the watchdog's health entry
+        run: node scripts/watchdog-alive.mjs https://congressional-terminal-chi-silk.vercel.app
