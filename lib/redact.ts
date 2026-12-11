@@ -67,6 +67,7 @@ const SECRET_ENV_NAMES = [
   "CRON_SECRET",
   "AUTH_SECRET",
   "AUTH_GITHUB_SECRET",
+  "WATCHDOG_GITHUB_TOKEN",
 ] as const;
 
 // Below this length a value is too short to be a real credential and too likely

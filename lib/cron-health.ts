@@ -52,17 +52,24 @@ export type CronRoute = {
   // shared fmp route string that forced it ended at HO 806, and the
   // POLY-SHUTDOWN chronicErr that kept it ended at HO 808.
   signal?: CronSignal;
+  // HO 846: the `error` or `orphaned` runs in a row before the watchdog
+  // (lib/watchdog.ts) opens an issue. A route firing once a day or less
+  // carries 1, since one failure costs it a day; the rest take the default, 2,
+  // since their next tick usually recovers.
+  failuresToAlert?: number;
 };
 
-// The 18 watched route keys, one per vercel.json entry since HO 806 (19 until
-// HO 834); there were 20 entries over 19 route strings until the markets
+// The 19 watched route keys, one per vercel.json entry since HO 806 (19 until
+// HO 834, 18 until HO 846); there were 20 entries over 19 route strings until the markets
 // `?source=fmp` entry went. /api/cron/lda-rollup is watched since HO 737, which closes the gap HO
 // 676 found while adding the roster route and filed rather than fixed.
 // The count read 14 while listing 15 before HO 676; corrected with the addition
 // rather than left to drift further, again with lda-rollup's (HO 737), again
 // with general-ballot's (HO 749), and again with committee-meetings' (HO 754).
 // The ratings route's entry left with its cron at HO 834, on Corey's ruling of
-// Nov 25: 19 to 18.
+// Nov 25: 19 to 18. HO 846 adds the watchdog's own entry, so /api/health reads
+// whether the watchdog runs and the dead-man workflow (watchdog-alive.yml) can
+// read that: 18 to 19.
 export const CRON_ROUTES: readonly CronRoute[] = [
   { path: "/api/cron/summarize", schedule: "*/10 * * * *", maxStaleMs: 30 * MIN }, // every 10m
   { path: "/api/cron/news", schedule: "*/30 * * * *", maxStaleMs: 70 * MIN }, // every 30m
@@ -80,21 +87,25 @@ export const CRON_ROUTES: readonly CronRoute[] = [
   { path: "/api/cron/committees", schedule: "5 */6 * * *", maxStaleMs: 13 * HOUR }, // every 6h at :05
   // HO 754: the meetings step's own route, split from committees. 2x cadence + 1h grace.
   { path: "/api/cron/committee-meetings", schedule: "50 */12 * * *", maxStaleMs: 25 * HOUR }, // every 12h
-  { path: "/api/sync-votes", schedule: "0 10 * * *", maxStaleMs: 26 * HOUR }, // daily
+  { path: "/api/sync-votes", schedule: "0 10 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   { path: "/api/cron/primaries", schedule: "0 0,12 * * *", maxStaleMs: 26 * HOUR }, // twice daily (HO 560 C3)
-  { path: "/api/cron/rating-history", schedule: "0 15 * * *", maxStaleMs: 26 * HOUR }, // daily
-  { path: "/api/cron/race-challengers", schedule: "30 12 * * *", maxStaleMs: 26 * HOUR }, // daily (HO 660)
-  { path: "/api/cron/lda", schedule: "0 8 * * *", maxStaleMs: 26 * HOUR }, // daily
+  { path: "/api/cron/rating-history", schedule: "0 15 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
+  { path: "/api/cron/race-challengers", schedule: "30 12 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily (HO 660)
+  { path: "/api/cron/lda", schedule: "0 8 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   // HO 737 — the gap HO 676 filed. This route writes the four /lobbying
   // dashboard_state blobs, so an unwatched silent stop is invisible: no
   // invocation means no function error for Vercel to alert on either. Watched
   // on cron_runs like every other daily (50 rows since 2026-07-31, 30/30
   // success in the 30 days before it landed), 26h = one cadence + 2h grace
   // (one missed fire, the daily rule above).
-  { path: "/api/cron/lda-rollup", schedule: "0 22 * * *", maxStaleMs: 26 * HOUR, signal: "cron_runs" }, // daily (HO 580)
-  { path: "/api/cron/amendments", schedule: "0 7 * * *", maxStaleMs: 26 * HOUR }, // daily
-  { path: "/api/cron/nominations", schedule: "0 9 * * *", maxStaleMs: 26 * HOUR }, // daily
-  { path: "/api/cron/weekly-report", schedule: "30 9 * * 1", maxStaleMs: 9 * DAY, windowOnly: true }, // weekly
+  { path: "/api/cron/lda-rollup", schedule: "0 22 * * *", maxStaleMs: 26 * HOUR, signal: "cron_runs", failuresToAlert: 1 }, // daily (HO 580)
+  { path: "/api/cron/amendments", schedule: "0 7 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
+  { path: "/api/cron/nominations", schedule: "0 9 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
+  { path: "/api/cron/weekly-report", schedule: "30 9 * * 1", maxStaleMs: 9 * DAY, windowOnly: true, failuresToAlert: 1 }, // weekly
+  // HO 846: the watchdog itself, hourly at :25, a minute no other cron uses.
+  // 2x cadence + 1h grace. It never reads its own entry: the dead-man workflow
+  // (.github/workflows/watchdog-alive.yml) reads it through /api/health.
+  { path: "/api/cron/watchdog", schedule: "25 * * * *", maxStaleMs: 3 * HOUR }, // hourly at :25
 ];
 
 export type CronRouteHealth = {

@@ -131,6 +131,10 @@
     {
       "path": "/api/cron/general-ballot",
       "schedule": "20 */2 * * *"
+    },
+    {
+      "path": "/api/cron/watchdog",
+      "schedule": "25 * * * *"
     }
   ]
 }
