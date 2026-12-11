@@ -71,7 +71,8 @@
     "check:stage-law": "tsx scripts/check-stage-law.ts",
     "check:bills-plans": "tsx scripts/check-bills-plans.ts",
     "check:rollover": "tsx scripts/check-rollover.ts",
-    "check:lda-gaps": "tsx scripts/check-lda-gaps.ts"
+    "check:lda-gaps": "tsx scripts/check-lda-gaps.ts",
+    "check:watchdog": "tsx scripts/check-watchdog.ts"
   },
   "dependencies": {
     "@google/genai": "^1.51.0",
