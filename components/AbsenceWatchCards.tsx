@@ -61,6 +61,8 @@ const NOTCH_MIN = 9; // the notch's own left bound inside the panel
 
 export type AbsenceCardData = {
   bioguideId: string;
+  /** HO 847: the stored members.depiction_url, the face's photo. Null draws initials. */
+  depictionUrl: string | null;
   name: string;
   party: string | null;
   state: string;
@@ -230,14 +232,14 @@ export function AbsenceWatchCards({ rows }: { rows: AbsenceCardData[] }) {
                     border on .abw-card loses the inner frame the face draws. */}
                 <div className="abw-card-mat">
                   <div className="abw-card-face">
-                    {/* Real portrait, one implementation: SponsorPhoto owns the
-                        bioguide URL and the onError->initials fallback for the
-                        whole app (HO 645 gave it the explicit-height prop this
-                        0.85 face needs). Dim initials rather than party-coloured
-                        ones — C3, the surname below is the card's one bright
-                        element. */}
+                    {/* Real portrait: SponsorPhoto renders the member's stored
+                        Congress.gov address (members.depiction_url, since HO
+                        847) with its onError->initials fallback (HO 645 gave it
+                        the explicit-height prop this 0.85 face needs). Dim
+                        initials rather than party-coloured ones — C3, the
+                        surname below is the card's one bright element. */}
                     <SponsorPhoto
-                      bioguideId={m.bioguideId}
+                      url={m.depictionUrl}
                       name={m.name}
                       partyColor="var(--text-dim)"
                       width={FACE_W}

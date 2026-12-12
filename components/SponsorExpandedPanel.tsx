@@ -67,6 +67,7 @@ export function SponsorExpandedPanel({
   sponsorParty,
   sponsorState,
   bioguideId,
+  depictionUrl,
   chamber,
   stats,
   topics,
@@ -87,6 +88,9 @@ export function SponsorExpandedPanel({
   sponsorParty: string | null;
   sponsorState: string | null;
   bioguideId: string | null;
+  // HO 847: the stored members.depiction_url, threaded from the MemberRanking
+  // row, for both portraits. Null draws the initials.
+  depictionUrl: string | null;
   chamber: Chamber;
   stats: SponsorStats;
   topics: SponsorTopic[];
@@ -159,7 +163,7 @@ export function SponsorExpandedPanel({
           {compact ? (
             <div className="sponsor-card-idline">
               <SponsorPhoto
-                bioguideId={bioguideId}
+                url={depictionUrl}
                 name={sponsorName}
                 partyColor={partyColor}
                 width={56}
@@ -182,7 +186,7 @@ export function SponsorExpandedPanel({
           ) : (
             <>
               <SponsorPhoto
-                bioguideId={bioguideId}
+                url={depictionUrl}
                 name={sponsorName}
                 partyColor={partyColor}
                 width={96}

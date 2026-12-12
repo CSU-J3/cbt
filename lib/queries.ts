@@ -6065,6 +6065,9 @@ export type AbsenceWatch = {
 export type AbsentMember = {
   bioguideId: string;
   name: string;
+  // HO 847: the stored members.depiction_url, the card's photo. Null where none
+  // is stored, and the card draws initials.
+  depictionUrl: string | null;
   party: string | null; // normalized 'R' | 'D' | 'I'
   state: string;
   chamber: string; // 'house' | 'senate'
@@ -6204,6 +6207,7 @@ async function queryAbsenceWatch(): Promise<AbsenceWatch> {
   const popRes = await db.execute({
     sql: `SELECT p.bioguide_id AS bioguideId, m.name AS name, m.party AS party,
                  m.state AS state, m.chamber AS chamber,
+                 m.depiction_url AS depictionUrl,
                  p.total AS total, p.not_voting AS nv, p.congress AS congress
             FROM member_participation p
             JOIN members m ON m.bioguide_id = p.bioguide_id
@@ -6214,13 +6218,14 @@ async function queryAbsenceWatch(): Promise<AbsenceWatch> {
     args: [PARTICIPATION_FLOOR],
   });
 
-  type Pop = { name: string; party: string | null; state: string; chamber: string; missedPct: number; missedVotes: number; totalVotes: number; congress: number | null };
+  type Pop = { name: string; depictionUrl: string | null; party: string | null; state: string; chamber: string; missedPct: number; missedVotes: number; totalVotes: number; congress: number | null };
   const pop = new Map<string, Pop>();
   for (const r of popRes.rows) {
     const total = Number(r.total ?? 0);
     if (total <= 0) continue;
     pop.set(String(r.bioguideId ?? ""), {
       name: String(r.name ?? ""),
+      depictionUrl: (r.depictionUrl as string | null) ?? null,
       party: (r.party as string | null) ?? null,
       state: String(r.state ?? ""),
       chamber: String(r.chamber ?? ""),
@@ -6343,6 +6348,7 @@ async function queryAbsenceWatch(): Promise<AbsenceWatch> {
       found.push({
         bioguideId: bio,
         name: meta.name,
+        depictionUrl: meta.depictionUrl,
         party: meta.party,
         state: meta.state,
         chamber,
@@ -7837,6 +7843,13 @@ export type MemberRanking = {
   // HO 200: USCPR total score (e.g. "57%") for the expanded-card scorecard
   // detail. Same LEFT JOIN, one extra column — no new query. Null off-sheet.
   palestineScore: string | null;
+  // HO 847: the stored members.depiction_url, the expanded panel's portrait.
+  // Null where none is stored, and the portrait draws initials. getMembersRanked
+  // always sets it. It's optional because CommitteeRosterMember extends this
+  // type and getCommitteeRoster doesn't select it (HO 847 left that reader as it
+  // was), so a committee-scoped /members row has none and its portrait draws
+  // initials.
+  depiction_url?: string | null;
 };
 
 export type MemberParty = "D" | "R" | "I";
@@ -7989,6 +8002,7 @@ export const getMembersRanked = unstable_cache(
       ${participationAggCte()}
       SELECT
         m.bioguide_id, m.name, m.party, m.state, m.chamber, m.district,
+        m.depiction_url,
         COALESCE(b.total,   0) AS total,
         COALESCE(b.enacted, 0) AS enacted,
         b.passrate             AS passrate,
@@ -8039,6 +8053,7 @@ export const getMembersRanked = unstable_cache(
           ? null
           : Number(r.palestine_rank),
       palestineScore: (r.palestine_score as string | null) ?? null,
+      depiction_url: (r.depiction_url as string | null) ?? null,
     }));
   },
   ["getMembersRanked"],

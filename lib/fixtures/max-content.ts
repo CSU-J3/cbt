@@ -154,6 +154,9 @@ function fixtureMember(
     // `FX` prefix so a fixture id can never collide with a real bioguide id
     // (real ones are a letter followed by six digits).
     bioguideId: `FX${String(i).padStart(5, "0")}`,
+    // HO 847: no stored photo, so the face draws initials at once. The built
+    // Bioguide address it got before HO 847 named an FX id, which no member has.
+    depictionUrl: null,
     name: `Fixture Member ${FIXTURE_SURNAMES[i]!}`,
     party,
     state,

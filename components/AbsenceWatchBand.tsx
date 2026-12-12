@@ -231,6 +231,11 @@ export function AbsenceWatchBand({
           const sinceLabel = formatSince(m.lastCastDate, nowMs);
           return {
             bioguideId: m.bioguideId,
+            // HO 847: the stored photo address. `?? null` covers a row without
+            // the field. Next 16.3.4 keys unstable_cache on the function's
+            // source text (unstable-cache.js:58, read at HO 847, not measured),
+            // so a band cached before HO 847 misses instead of arriving here.
+            depictionUrl: m.depictionUrl ?? null,
             name: m.name,
             party: m.party,
             state: m.state,

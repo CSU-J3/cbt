@@ -14,7 +14,7 @@ function initials(name: string): string {
 }
 
 export function SponsorPhoto({
-  bioguideId,
+  url,
   name,
   partyColor,
   // HO 198: the expanded member card uses a 96px photo; the member hub keeps
@@ -26,23 +26,28 @@ export function SponsorPhoto({
   // bioguide URL or the onError->initials fallback (HO 507's shared-component
   // rule). Omitted, every existing caller renders byte-identically.
   //
-  // HO 673 CORRECTION: this comment used to claim there stays "exactly ONE
-  // implementation" of that URL and fallback. That is false and was false when
-  // written. A second implementation lives at components/BillExpandPanel.tsx
-  // (the local `SponsorPhoto`), and it resolves a DIFFERENT source: this one
-  // CONSTRUCTS bioguide.congress.gov/bioguide/photo/<X>/<ID>.jpg from the
-  // bioguide id, while that one renders the STORED members.depiction_url
-  // (a congress.gov/img/member/... URL). Both carry their own onError->initials
-  // fallback. HO 673 edited the BillExpandPanel copy (portrait always-on) and
-  // deliberately did NOT unify them: switching the panel's image source is a
-  // behaviour change beyond that HO's ruling. The unification is filed in
-  // docs/backlog.md with both hosts named.
+  // HO 847: this component and the local `SponsorPhoto` in
+  // components/BillExpandPanel.tsx now render the same source, the member's
+  // STORED members.depiction_url (a www.congress.gov/img/member/... address),
+  // passed in as `url` by each caller's reader. Until HO 847 this one built
+  // Bioguide's photo path from the bioguide id. By Dec 12, 2026 that path
+  // redirected to Bioguide's /photo/<ID>.jpg, which answered 404 (read in
+  // headless Chromium that day for D000628, whose stored address answered 200
+  // at 200x244), so the cards lost their photos. On prod at fe66487 that day
+  // each MIA face drew initials or kept a broken <img>, the second where the
+  // 404 landed before hydration, since onError never sees an error that fired
+  // before React attached it (filed with the fallback). HO 847 retired the
+  // built address. The onError->initials fallback still lives in both files,
+  // one copy each; that duplicate is filed at the HO 673 line in
+  // docs/backlog.md.
   height,
   // The card's face already draws its own 1px inner border, so a second hairline
   // here would double it. Default keeps every prior caller unchanged.
   bordered = true,
 }: {
-  bioguideId: string | null;
+  // The stored members.depiction_url. Null (no stored photo) draws the
+  // initials at once.
+  url: string | null;
   name: string;
   partyColor: string;
   width?: number;
@@ -50,9 +55,6 @@ export function SponsorPhoto({
   bordered?: boolean;
 }) {
   const [errored, setErrored] = useState(false);
-  const url = bioguideId
-    ? `https://bioguide.congress.gov/bioguide/photo/${bioguideId[0]}/${bioguideId}.jpg`
-    : null;
   const box = height === undefined ? { width } : { width, height };
   // Interpolated WITH its trailing space so the DEFAULT class string stays
   // byte-identical to the pre-645 literal — /members renders through this

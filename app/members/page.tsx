@@ -421,6 +421,9 @@ export default async function MembersPage({
             sponsorParty={m.party}
             sponsorState={m.state}
             bioguideId={m.bioguide_id}
+            // HO 847: the stored photo address; null on a committee-scoped row,
+            // since getCommitteeRoster selects none.
+            depictionUrl={m.depiction_url ?? null}
             chamber={m.chamber}
             stats={expansion.stats}
             topics={expansion.topics}
