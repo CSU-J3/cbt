@@ -3,8 +3,9 @@
 // .github/workflows/watchdog-alive.yml). No network, no store and no secret: the
 // SQL runs against an in-memory SQLite built from scripts/migrate.ts's own
 // cron_runs DDL (as check:rollover's case 5 does), the GitHub client against a
-// stub fetch, and the credentials are fake values set in this process. The four
-// cases (docs/handoffs/846-cron-watchdog.md § 2):
+// stub fetch, and the credentials are fake values set in this process. The five
+// cases (docs/handoffs/846-cron-watchdog.md § 2; case 5,
+// docs/handoffs/848-watchdog-hardening.md § 2):
 //   1. the conditions: a daily route's lone error reads failing and a sub-daily
 //      route's doesn't until its second in a row; orphaned counts as error; a
 //      success or timeout between two errors breaks the run; two timeouts in a
@@ -43,7 +44,23 @@
 //      failuresToAlert: 1 and one firing more often carries none; nothing else
 //      runs at minute 25; the dead-man reads the host the e2e specs default to
 //      (a missing workflow file is a flagged problem); redactSecrets names
-//      WATCHDOG_GITHUB_TOKEN.
+//      WATCHDOG_GITHUB_TOKEN;
+//   5. the hardening (HO 848): a normal run yields to a `running` watchdog row
+//      with a lower id and to a `success` one started 30 s before, and not to
+//      one started 3 minutes before, one with a higher id, a general-ballot
+//      row or its own twin (a retried INSERT's, the review's finding), and a
+//      yielded run makes no GitHub call; the self-test, on a stub and a fake
+//      clock, answers ok on a listing that shows its issue on the 5th poll
+//      (listedAfterMs 12 s from an open 4 s in, a completed close), ends a
+//      listing that never shows it 40 s after the open with a comment, a
+//      not-planned close and a failure at `list`, ends at 45 s after its start
+//      when the open lands 10 s in, keeps polling past a list that throws and
+//      names it when the poll ends, and keeps to the 3 s slots after a slow
+//      list; the dead-man's judge passes a healthy entry whose last run is
+//      `success` and fails `timeout`, `error`, `running`, a missing entry, an
+//      unhealthy one, a body that isn't JSON and a two-line health error, each
+//      on one line; no line of closeComment's output opens on a word and a
+//      colon.
 //
 // THE CONTROLS. A case passes only if every check holds on the tree AND every
 // mutant the handoff names reads red on at least one check, each mutant its own
@@ -61,9 +78,20 @@
 // query ran, the logged store saw queries). The client's two defaults are
 // measured on real timers (about 10 s). Case 4's four plants must each be
 // flagged. HO 846's review planted 23 breakages in copies of the lib files
-// (review-846/cw-mut.mjs); this check reads red on all 23.
+// (review-846/cw-mut.mjs); this check reads red on all 23. Case 5's mutants
+// are a store client that rewrites the yield's query (running rows only, no id
+// compare, a 10 s window, and the review's own: no twin exclusion), a run that
+// lists GitHub before the yield, the self-test's options set to today's 3
+// polls 1 s apart or with no 45 s cap, a client that drops the not-planned
+// close, today's healthy-only rule composed on judge, and today's `Cleared:`
+// opener composed on closeComment. Its controls: each rewrite changed the
+// yield's query, a run that doesn't yield made GitHub calls on the recording
+// client, the fake clock's self-test listed, importing the dead-man ran no
+// main() while running it as the entry point did, and the copy mutant changed
+// a line.
 //
 //   npm run check:watchdog
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createClient, type Client } from "@libsql/client";
 import { CRON_ROUTES, type CronRoute } from "../lib/cron-health";
@@ -74,8 +102,10 @@ import {
 import { redactSecrets } from "../lib/redact";
 import {
   WATCHDOG_PATH,
+  WATCHDOG_YIELD_MS,
   WRITE_CAP,
   applyCap,
+  closeComment,
   cronFiresPerDay,
   decide,
   errorCell,
@@ -88,17 +118,35 @@ import {
   parseMarker,
   planReconcile,
   readFleet,
+  runSelftest,
   watchdogIssues,
+  watchdogRun,
   watchdogTick,
+  type CloseAction,
+  type CloseContext,
   type Condition,
+  type FleetSources,
   type HealthEntry,
   type IssueListing,
+  type IssueReader,
   type IssueWriter,
   type MarkerKind,
   type Plan,
   type RunRow,
+  type SelftestOpts,
+  type SelftestResult,
   type WatchdogIssue,
+  type WatchdogPayload,
+  type YieldPayload,
 } from "../lib/watchdog";
+import { judge } from "./watchdog-alive.mjs";
+
+// The dead-man's import ran no main(): main() sets process.exitCode on any
+// argv this process has (no base URL here), so a set code means it ran.
+const exitCodeAfterImport = process.exitCode;
+// And as the entry point it does run main(), from the repo root as
+// watchdog-alive.yml runs it: no URL, so it fails before any request.
+const entryRun = spawnSync(process.execPath, ["scripts/watchdog-alive.mjs"], { encoding: "utf8" });
 
 // Fake credentials, each at least redactSecrets' 8 characters. No real value is
 // read or set anywhere in this check.
@@ -888,6 +936,397 @@ function case4(): { checks: Check[]; plants: Control[]; detail: string[] } {
   return { checks, plants, detail };
 }
 
+// ── 5. The hardening (HO 848) ───────────────────────────────────────────────
+// A GitHub client that lists and writes nothing, recording every call.
+class RecordingGitHub implements IssueReader, IssueWriter {
+  calls: string[] = [];
+  async listOpenIssues() {
+    this.calls.push("list open");
+    return [] as IssueListing[];
+  }
+  async listClosedIssues() {
+    this.calls.push("list closed");
+    return [] as IssueListing[];
+  }
+  async ensureLabel() {
+    this.calls.push("label");
+    return true;
+  }
+  async openIssue() {
+    this.calls.push("open");
+    return 1;
+  }
+  async comment() {
+    this.calls.push("comment");
+  }
+  async close() {
+    this.calls.push("close");
+  }
+}
+
+// A fake clock and a stub GitHub for the self-test: the issue it opens shows
+// in the open listing `showAfterMs` after its open (never with null), and the
+// open itself lands `openDelayMs` into the self-test. The lists numbered in
+// `throwOn` (1 is the first) throw as the client does after its retry.
+class Clock {
+  t = 0;
+  now = () => this.t;
+  sleep = async (ms: number) => {
+    this.t += ms;
+  };
+}
+class SelftestStub implements IssueWriter {
+  lists: number[] = [];
+  writes: string[] = [];
+  comments: string[] = [];
+  openedAt: number | null = null;
+  body = "";
+  state = "open";
+  constructor(private clock: Clock, private showAfterMs: number | null, private openDelayMs = 0, private throwOn: number[] = []) {}
+  async ensureLabel() {
+    return true;
+  }
+  async openIssue(_title: string, body: string) {
+    this.clock.t += this.openDelayMs;
+    this.openedAt = this.clock.t;
+    this.body = body;
+    this.writes.push("open 7");
+    return 7;
+  }
+  async listOpenIssues(): Promise<IssueListing[]> {
+    this.lists.push(this.clock.t);
+    if (this.throwOn.includes(this.lists.length)) throw new Error(`GitHub GET /repos/CSU-J3/cbt/issues answered 502 on list ${this.lists.length}`);
+    const shown = this.openedAt != null && this.state === "open" && this.showAfterMs != null && this.clock.t - this.openedAt >= this.showAfterMs;
+    return shown ? [{ number: 7, state: "open", body: this.body, author_association: "OWNER" }] : [];
+  }
+  async comment(issue: number, body: string) {
+    this.comments.push(body);
+    this.writes.push(`comment ${issue}`);
+  }
+  async close(issue: number, reason: "completed" | "not_planned") {
+    this.state = "closed";
+    this.writes.push(`close ${issue} ${reason}`);
+  }
+}
+
+type Judged = { ok: boolean; line: string };
+type C5 = {
+  run(db: Store, runId: number, gh: RecordingGitHub): Promise<{ payload: WatchdogPayload | YieldPayload; chronicErr?: string }>;
+  selftest(gh: SelftestStub, clock: Clock): Promise<SelftestResult>;
+  judge(status: number, text: string): Judged;
+  closeComment(a: CloseAction, ctx: CloseContext): string;
+};
+const sources5 = (db: Store, gh: RecordingGitHub): FleetSources => ({
+  db,
+  routes: CRON_ROUTES,
+  health: async () => ({ routes: [...entriesFor().values()] }),
+  gh,
+});
+const clockOpts = (clock: Clock, over: SelftestOpts = {}): SelftestOpts => ({ now: clock.now, sleep: clock.sleep, ...over });
+const here5: C5 = {
+  run: (db, runId, gh) => watchdogRun(sources5(db, gh), runId),
+  selftest: (gh, clock) => runSelftest(gh, clockOpts(clock)),
+  judge: (status, text) => judge(status, text) as Judged,
+  closeComment,
+};
+
+// The yield's query, found by its ORDER BY; each rewrite counts the queries it changed.
+const c5Seen = { runningOnly: 0, idCompare: 0, window: 0, twin: 0, callsOnARun: 0, lists: 0, copyChanged: 0 };
+const isYieldQuery = (s: Stmt) => /ORDER BY id LIMIT 1/.test(s.sql) && /WHERE route = \? AND id < \?/.test(s.sql);
+const rewriting = (db: Store, fn: (s: Stmt) => Stmt, seen: keyof typeof c5Seen): Store =>
+  through(db as Client, (s) => {
+    if (!isYieldQuery(s)) return s;
+    const t = fn(s);
+    if (t.sql !== s.sql || JSON.stringify(t.args) !== JSON.stringify(s.args)) c5Seen[seen]++;
+    return t;
+  });
+const TODAY_LABELED = /^`[^`]+` (no longer reads |is fresh again, )/;
+const mutants5: { name: string; impl: C5 }[] = [
+  {
+    name: "count running rows only",
+    impl: { ...here5, run: (db, runId, gh) => here5.run(rewriting(db, (s) => ({ ...s, sql: s.sql.replace("WHERE route = ? AND id < ?", "WHERE route = ? AND status = 'running' AND id < ?") }), "runningOnly"), runId, gh) },
+  },
+  {
+    name: "drop the id compare",
+    impl: { ...here5, run: (db, runId, gh) => here5.run(rewriting(db, (s) => ({ ...s, sql: s.sql.replace("AND id < ?", "AND ? IS NOT NULL") }), "idCompare"), runId, gh) },
+  },
+  {
+    name: "set the window at 10 s",
+    impl: { ...here5, run: (db, runId, gh) => here5.run(rewriting(db, (s) => ({ ...s, args: s.args.map((a) => (a === WATCHDOG_YIELD_MS ? 10_000 : a)) }), "window"), runId, gh) },
+  },
+  {
+    // Not one the handoff names: the review's twin fix (a retried startCronRun INSERT), held the same way.
+    name: "yield to the run's own twin row",
+    impl: { ...here5, run: (db, runId, gh) => here5.run(rewriting(db, (s) => ({ ...s, sql: s.sql.replace("AND started_at <> (SELECT started_at FROM cron_runs WHERE id = ?)", "AND ? IS NOT NULL") }), "twin"), runId, gh) },
+  },
+  {
+    name: "read the GitHub listing before the yield",
+    impl: {
+      ...here5,
+      run: async (db, runId, gh) => {
+        await gh.listOpenIssues();
+        return here5.run(db, runId, gh);
+      },
+    },
+  },
+  { name: "poll 3 times 1 s apart (today's)", impl: { ...here5, selftest: (gh, clock) => runSelftest(gh, clockOpts(clock, { pollMs: 1_000, afterOpenMs: 2_000 })) } },
+  {
+    name: "skip the close on a failed list",
+    impl: {
+      ...here5,
+      selftest: (gh, clock) => {
+        const dropsIt: IssueWriter & Pick<IssueReader, "listOpenIssues"> = {
+          ensureLabel: () => gh.ensureLabel(),
+          openIssue: (t, b) => gh.openIssue(t, b),
+          listOpenIssues: () => gh.listOpenIssues(),
+          comment: (i, b) => gh.comment(i, b),
+          close: async (i, r) => (r === "not_planned" ? undefined : gh.close(i, r)),
+        };
+        return runSelftest(dropsIt, clockOpts(clock));
+      },
+    },
+  },
+  { name: "drop the 45 s cap", impl: { ...here5, selftest: (gh, clock) => runSelftest(gh, clockOpts(clock, { afterStartMs: Number.POSITIVE_INFINITY })) } },
+  {
+    name: "today's healthy-only rule",
+    impl: {
+      ...here5,
+      judge: (status, text) => {
+        const v = judge(status, text) as Judged;
+        let entry: { healthy?: unknown } | undefined;
+        try {
+          entry = (JSON.parse(text) as { routes?: { path?: string; healthy?: unknown }[] }).routes?.find((r) => r?.path === WATCHDOG_PATH);
+        } catch {
+          entry = undefined;
+        }
+        return entry?.healthy === true ? { ok: true, line: v.line } : v;
+      },
+    },
+  },
+  {
+    name: "today's `Cleared:` opener",
+    impl: {
+      ...here5,
+      closeComment: (a, ctx) => {
+        const s = closeComment(a, ctx);
+        return TODAY_LABELED.test(s) ? (c5Seen.copyChanged++, `Cleared: ${s}`) : s;
+      },
+    },
+  },
+];
+
+const healthBody = (entry: Record<string, unknown> | null, status = 200) =>
+  JSON.stringify({ healthy: status === 200, checkedAt: iso(T0), routes: entry ? [{ path: "/api/cron/news", healthy: true, lastStatus: "success" }, { path: WATCHDOG_PATH, ...entry }] : [{ path: "/api/cron/news", healthy: true, lastStatus: "success" }] });
+const wdEntry = (healthy: boolean, lastStatus: string | null, note?: string) => ({ healthy, lastStatus, lastRunAt: iso(T0), freshAt: iso(T0), ageMs: 0, maxStaleMs: 2 * HOUR, ...(note ? { note } : {}) });
+
+async function case5(v: C5, isHere: boolean): Promise<Check[]> {
+  const checks: Check[] = [];
+  // The yield, at the real clock: the store's rows start relative to now, as the route's julianday reads them.
+  const now = Date.now();
+  const yieldAt = async (seeds: Seed[], ownIndex: number) => {
+    const db = await store(seeds);
+    const gh = new RecordingGitHub();
+    const r = await v.run(db, ownIndex + 1, gh);
+    return { payload: r.payload, calls: gh.calls };
+  };
+  const yielded = (p: WatchdogPayload | YieldPayload) => ("yielded" in p ? p.yielded : null);
+  const own: Seed = { route: WATCHDOG_PATH, status: "running", at: now };
+  {
+    // 5 s, off the 10 s mutant's edge (the review's flake: at 10 s that mutant's red list varied run to run).
+    const r = await yieldAt([{ route: WATCHDOG_PATH, status: "running", at: now - 5_000 }, own], 1);
+    const y = yielded(r.payload);
+    checks.push({ what: "a `running` watchdog row with a lower id, started 5 s before, is yielded to", ok: y?.id === 1 && y.status === "running", note: JSON.stringify(y) });
+  }
+  {
+    const r = await yieldAt([{ route: WATCHDOG_PATH, status: "success", at: now - 30_000 }, own], 1);
+    const y = yielded(r.payload);
+    checks.push({ what: "a `success` row with a lower id, started 30 s before, is yielded to", ok: y?.id === 1 && y.status === "success", note: JSON.stringify(y) });
+  }
+  {
+    const r = await yieldAt([{ route: WATCHDOG_PATH, status: "success", at: now - 3 * MIN }, own], 1);
+    if (isHere) c5Seen.callsOnARun += r.calls.length;
+    checks.push({ what: "one started 3 minutes before isn't", ok: yielded(r.payload) === null && "watched" in r.payload, note: `calls ${r.calls.join(", ")}` });
+  }
+  {
+    const r = await yieldAt([{ ...own }, { route: WATCHDOG_PATH, status: "running", at: now - 5_000 }], 0);
+    checks.push({ what: "a row with a higher id isn't, though it started 5 s before", ok: yielded(r.payload) === null });
+  }
+  {
+    const r = await yieldAt([{ route: "/api/cron/general-ballot", status: "running", at: now - 10_000 }, own], 1);
+    checks.push({ what: "a general-ballot row isn't", ok: yielded(r.payload) === null });
+  }
+  {
+    // A retried startCronRun INSERT that landed twice: a lower id, the run's own started_at to the millisecond.
+    const r = await yieldAt([{ ...own }, { ...own }], 1);
+    checks.push({ what: "the run's own twin row (a lower id, its started_at to the millisecond, as a retried INSERT leaves) isn't", ok: yielded(r.payload) === null, note: JSON.stringify(yielded(r.payload)) });
+  }
+  {
+    const r = await yieldAt([{ route: WATCHDOG_PATH, status: "success", at: now - 30_000 }, own], 1);
+    checks.push({ what: "a yielded run makes no GitHub call on a recording client", ok: yielded(r.payload)?.id === 1 && r.calls.length === 0, note: `calls ${r.calls.join(", ") || "none"}` });
+  }
+
+  // The self-test, on the stub and the fake clock.
+  {
+    // The open lands 4 s in, so listedAfterMs from the open (12 s) and from the start (16 s) differ.
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, 10_000, 4_000);
+    const r = await v.selftest(gh, clock);
+    if (isHere) c5Seen.lists += gh.lists.length;
+    const since = gh.lists.map((t) => t - (gh.openedAt ?? 0));
+    checks.push({
+      what: "a listing that shows the issue on its 5th poll answers ok, listedAfterMs near 12 s from the open (4 s into the self-test), with a completed close",
+      ok:
+        r.selftest === "ok" && r.listedAfterMs >= 11_000 && r.listedAfterMs <= 13_000 && since.join(",") === "0,3000,6000,9000,12000" &&
+        gh.writes.join(",") === "open 7,comment 7,close 7 completed",
+      note: `${JSON.stringify(r)}; lists at ${since.join(", ")} ms after the open; ${gh.writes.join(", ")}`,
+    });
+  }
+  {
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, null);
+    const r = await v.selftest(gh, clock);
+    const since = gh.lists.map((t) => t - (gh.openedAt ?? 0));
+    const gaps = since.slice(1).map((t, i) => t - since[i]!);
+    checks.push({
+      what: "a listing that never shows it ends its poll 40 s after the open, lists every 3 s, comments, closes as not planned and answers a failure at `list`",
+      ok:
+        r.selftest === "failed" && r.step === "list" && r.issue === 7 && since.at(-1) === 40_000 && gaps.slice(0, -1).every((g) => g === 3_000) &&
+        gh.comments[0] === "The self-test didn't find this in the open listing within 40 s of its open." && gh.writes.join(",") === "open 7,comment 7,close 7 not_planned" &&
+        r.error === "issue 7 isn't in the open listing with the self-test marker 40 s after its open; closed as not planned",
+      note: `${JSON.stringify(r)}; ${since.length} lists, the last ${since.at(-1)} ms after the open; ${gh.writes.join(", ")}`,
+    });
+  }
+  {
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, null, 10_000);
+    const r = await v.selftest(gh, clock);
+    checks.push({
+      what: "an open 10 s into the self-test ends its poll 45 s after the start",
+      ok: r.selftest === "failed" && r.step === "list" && gh.lists.at(-1) === 45_000 && gh.comments[0] === "The self-test didn't find this in the open listing within 35 s of its open.",
+      note: `the last list at ${gh.lists.at(-1)} ms; ${gh.comments[0] ?? "no comment"}`,
+    });
+  }
+  {
+    // The review's finding: a list that throws (the client's two failed attempts) ended the poll with no cleanup.
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, 10_000, 0, [2]);
+    const r = await v.selftest(gh, clock);
+    checks.push({
+      what: "a list that throws mid-poll doesn't end the poll: the listing that shows it on the 5th poll still answers ok",
+      ok: r.selftest === "ok" && r.listedAfterMs === 12_000 && gh.lists.length === 5 && gh.writes.join(",") === "open 7,comment 7,close 7 completed",
+      note: `${JSON.stringify(r)}; lists at ${gh.lists.join(", ")}`,
+    });
+  }
+  {
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, null, 0, [15]);
+    const r = await v.selftest(gh, clock);
+    checks.push({
+      what: "a poll whose last list throws still comments, closes as not planned and names the failed list",
+      ok:
+        r.selftest === "failed" && r.step === "list" && gh.writes.join(",") === "open 7,comment 7,close 7 not_planned" &&
+        r.error === "issue 7 isn't in the open listing with the self-test marker 40 s after its open (1 of 15 lists failed, the last: GitHub GET /repos/CSU-J3/cbt/issues answered 502 on list 15); closed as not planned",
+      note: `${JSON.stringify(r)}; ${gh.writes.join(", ")}`,
+    });
+  }
+  {
+    // Two lists throw: the answer counts both and names the more recent (round 2 of the review).
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, null, 0, [3, 9]);
+    const r = await v.selftest(gh, clock);
+    checks.push({
+      what: "a poll with two lists that throw counts both and names the more recent",
+      ok:
+        r.selftest === "failed" && r.step === "list" && gh.writes.join(",") === "open 7,comment 7,close 7 not_planned" &&
+        r.error === "issue 7 isn't in the open listing with the self-test marker 40 s after its open (2 of 15 lists failed, the last: GitHub GET /repos/CSU-J3/cbt/issues answered 502 on list 9); closed as not planned",
+      note: JSON.stringify(r),
+    });
+  }
+  {
+    // A slow list: the second takes 10 s (the client's timeout and retry). The next list keeps to the 3 s slots.
+    const clock = new Clock();
+    const gh = new SelftestStub(clock, null);
+    const slow: IssueWriter & Pick<IssueReader, "listOpenIssues"> = {
+      ensureLabel: () => gh.ensureLabel(),
+      openIssue: (t, b) => gh.openIssue(t, b),
+      listOpenIssues: async () => {
+        const out = await gh.listOpenIssues();
+        if (gh.lists.length === 2) clock.t += 10_000;
+        return out;
+      },
+      comment: (i, b) => gh.comment(i, b),
+      close: (i, rr) => gh.close(i, rr),
+    };
+    await runSelftest(slow, clockOpts(clock));
+    const starts = gh.lists.map((t) => t - (gh.openedAt ?? 0));
+    checks.push({
+      what: "after a list that takes 10 s, the next list waits for the next 3 s slot (no burst)",
+      ok: starts.slice(0, 4).join(",") === "0,3000,15000,18000" && new Set(starts).size === starts.length,
+      note: `lists at ${starts.join(", ")} ms after the open`,
+    });
+  }
+
+  // The dead-man's judge.
+  {
+    const ok = v.judge(200, healthBody(wdEntry(true, "success")));
+    checks.push({ what: "a healthy entry whose last run is `success` passes", ok: ok.ok && ok.line.includes("last run success"), note: ok.line });
+    const failing: [string, number, string, string][] = [
+      ["`timeout`", 200, healthBody(wdEntry(true, "timeout")), "last run timeout"],
+      ["`error`", 503, healthBody(wdEntry(false, "error", "last run error"), 503), "last run error"],
+      ["`running`", 200, healthBody(wdEntry(true, "running")), "last run running"],
+      ["a missing entry", 200, healthBody(null), `no ${WATCHDOG_PATH} entry`],
+      ["an unhealthy entry", 503, healthBody(wdEntry(false, "success", "no success/timeout in 3.1h (> 2.0h)"), 503), "healthy false"],
+      ["a body that isn't JSON", 502, "<html>Bad gateway</html>", "isn't JSON"],
+      // /api/health's catch path: its error is the store's message, which can span lines (the review's finding).
+      ["a health error that spans two lines", 503, JSON.stringify({ healthy: false, checkedAt: iso(T0), error: "SERVER_ERROR: first line\nsecond line" }), "its error: SERVER_ERROR: first line second line"],
+    ];
+    for (const [what, status, text, says] of failing) {
+      const j = v.judge(status, text);
+      checks.push({ what: `${what} fails with one line`, ok: !j.ok && j.line.includes(says) && !j.line.includes("\n"), note: j.line });
+    }
+  }
+
+  // The copy: no line of closeComment opens on a word and a colon, across the four kinds.
+  {
+    const at = iso(T0 + 25 * MIN);
+    const NEWS = route("/api/cron/news");
+    const close = (r: string, kind: MarkerKind, why: CloseAction["why"] = "cleared"): CloseAction => ({ op: "close", route: r, kind, issue: 5, why });
+    const failRows = (await readFleet(await store(series(AMENDMENTS.path, ["error", "error", "success"], 24 * HOUR)), CRON_ROUTES)).get(AMENDMENTS.path)!;
+    const timeoutRows = (await readFleet(await store(series(COMMITTEES.path, ["timeout", "timeout", "success"])), CRON_ROUTES)).get(COMMITTEES.path)!;
+    const newsRows = (await readFleet(await store(series(NEWS.path, ["success"], 30 * MIN)), CRON_ROUTES)).get(NEWS.path)!;
+    const now5: Condition = { route: NEWS.path, kind: "failing", since: iso(T0), rows: [], threshold: 2 };
+    const outputs = [
+      v.closeComment(close(AMENDMENTS.path, "failing"), { rows: failRows, entry: undefined, now: undefined, threshold: 1, at }),
+      v.closeComment(close(AMENDMENTS.path, "failing"), { rows: [], entry: undefined, now: undefined, threshold: 1, at }),
+      v.closeComment(close(COMMITTEES.path, "timing-out"), { rows: timeoutRows, entry: undefined, now: undefined, threshold: 2, at }),
+      v.closeComment(close(COMMITTEES.path, "timing-out"), { rows: [], entry: undefined, now: undefined, threshold: 2, at }),
+      v.closeComment(close(NEWS.path, "stale"), { rows: newsRows, entry: { ...fresh(NEWS), freshAt: newsRows[0]!.started_at }, now: undefined, threshold: 0, at }),
+      v.closeComment(close(NEWS.path, "stale"), { rows: [], entry: fresh(NEWS), now: undefined, threshold: 0, at }),
+      v.closeComment(close(NEWS.path, "stale"), { rows: [], entry: { ...fresh(NEWS), freshAt: null }, now: undefined, threshold: 0, at }),
+      v.closeComment(close(NEWS.path, "stale"), { rows: [], entry: fresh(NEWS), now: now5, threshold: 0, at }),
+      v.closeComment(close(WATCHDOG_PATH, "selftest"), { rows: [], entry: undefined, now: undefined, threshold: 0, at }),
+      v.closeComment(close("/api/sync-race-ratings", "failing", "unlisted"), { rows: [], entry: undefined, now: undefined, threshold: 1, at }),
+    ];
+    const lines = outputs.flatMap((o) => o.split("\n"));
+    const labeled = lines.filter((l) => /^\s*[A-Za-z][A-Za-z'-]*:/.test(l));
+    checks.push({
+      what: "no line of closeComment's output opens on a word and a colon, across the four kinds",
+      ok: lines.length === 10 && labeled.length === 0,
+      note: labeled.length ? labeled.join(" | ") : `${lines.length} lines`,
+    });
+    checks.push({
+      what: "the three that opened on `Cleared:` open on the route",
+      ok:
+        outputs[6]!.startsWith("`/api/cron/news` no longer reads stale.") &&
+        outputs[4]!.startsWith("`/api/cron/news` is fresh again, its last success or timeout row 1, started") &&
+        outputs[1]!.startsWith("`/api/cron/amendments` no longer reads failing.") &&
+        outputs[0]!.startsWith("Cleared by row 3, `success`"),
+      note: [outputs[6], outputs[4], outputs[1], outputs[0]].map((o) => o!.split(" The watchdog closed")[0]).join(" | "),
+    });
+  }
+  return checks;
+}
+
 // ── The run ─────────────────────────────────────────────────────────────────
 async function runCase<T>(name: string, here: T, mutants: { name: string; impl: T }[], run: (v: T, isHere: boolean) => Promise<Check[]>, controls: () => Control[]) {
   const hereChecks = await run(here, true);
@@ -937,6 +1376,20 @@ await runCase("2. the reconcile", here2, mutants2, case2, () => [
 }
 const c4 = case4();
 results.push({ name: "4. the registry", here: c4.checks, mutants: [], controls: c4.plants });
+await runCase("5. the hardening", here5, mutants5, case5, () => [
+  { what: `the running-only rewrite changed the yield's query (${c5Seen.runningOnly})`, fired: c5Seen.runningOnly > 0 },
+  { what: `the id-compare rewrite changed the yield's query (${c5Seen.idCompare})`, fired: c5Seen.idCompare > 0 },
+  { what: `the 10 s rewrite changed the yield's arguments (${c5Seen.window})`, fired: c5Seen.window > 0 },
+  { what: `the twin rewrite changed the yield's query (${c5Seen.twin})`, fired: c5Seen.twin > 0 },
+  { what: `a run that doesn't yield made GitHub calls on the recording client (${c5Seen.callsOnARun})`, fired: c5Seen.callsOnARun > 0 },
+  { what: `the fake clock's self-test listed (${c5Seen.lists} lists)`, fired: c5Seen.lists > 0 },
+  { what: `importing scripts/watchdog-alive.mjs ran no main() (process.exitCode ${exitCodeAfterImport ?? "unset"})`, fired: exitCodeAfterImport === undefined },
+  {
+    what: `run as the entry point with no URL, scripts/watchdog-alive.mjs runs main() (exit ${entryRun.status}, ${JSON.stringify(entryRun.stdout.trim())})`,
+    fired: entryRun.status === 1 && entryRun.stdout.trim() === "watchdog-alive: FAIL no base URL given",
+  },
+  { what: `the copy mutant changed a line (${c5Seen.copyChanged})`, fired: c5Seen.copyChanged > 0 },
+]);
 
 // ── The verdict ─────────────────────────────────────────────────────────────
 let red = 0;
