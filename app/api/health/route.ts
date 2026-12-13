@@ -1,7 +1,9 @@
-// HO 477 cron-health pull surface. An external uptime monitor (UptimeRobot /
-// cron-job.org / Better Uptime) watches this and alerts on non-200 — the only
-// layer that catches a silently-stopped cron (a stopped cron logs no Vercel
-// function error to alert on; the freshness has to be PULLED).
+// HO 477 cron-health pull surface. A stopped cron logs no Vercel function error
+// to alert on, so its freshness has to be PULLED. The push has lived in the repo
+// since HO 846: /api/cron/watchdog reads these entries hourly and opens a GitHub
+// issue per incident, and .github/workflows/watchdog-alive.yml reads the
+// watchdog's own entry from outside Vercel. An uptime monitor on this route is
+// optional.
 //
 // Returns 200 when the whole fleet is fresh, 503 when any watched route is
 // stale or hard-failing (see lib/cron-health.ts for the liveness rule).

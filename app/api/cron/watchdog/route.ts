@@ -5,13 +5,20 @@
 // .github/workflows/watchdog-alive.yml reads its health entry from outside.
 //
 // Three modes, all behind the route-local Bearer CRON_SECRET check:
-//   (none)        the run, through wrapCronRoute, so it writes a cron_runs row;
+//   (none)        the run, through wrapCronRoute, so it writes a cron_runs row.
+//                 It first yields to another watchdog row started inside 2
+//                 minutes with a lower id (HO 848), and a run that yields
+//                 makes no GitHub request and answers `yielded` with that row;
 //   ?dry=1        the same evaluation and plan, GitHub read and never written,
 //                 no cron_runs row;
-//   ?selftest=1   opens `watchdog: self-test`, finds it in the open listing by
-//                 its marker, comments and closes it as completed; no
-//                 cron_runs row. A failed step answers 500 naming the step,
-//                 and the issue it opened (if any) stays open for Corey.
+//   ?selftest=1   lib/watchdog.ts's runSelftest (HO 848): opens `watchdog:
+//                 self-test`, lists every 3 s until the listing shows it by its
+//                 marker (40 s after the open at most, 45 s after the start),
+//                 comments and closes it as completed, and answers
+//                 listedAfterMs; no cron_runs row. A listing that never shows
+//                 it gets a comment and a not-planned close and answers 500 at
+//                 `list`; a failure at another step answers 500 naming it, and
+//                 the issue it opened (if any) stays open for Corey.
 // A missing WATCHDOG_GITHUB_TOKEN throws inside the run, so its row reads
 // `error` and /api/health marks the watchdog unhealthy.
 import { NextResponse } from "next/server";
@@ -21,14 +28,13 @@ import { getDb } from "@/lib/db";
 import { createGitHubClient, type GitHubClient } from "@/lib/github-issues";
 import { redactSecrets, redactValue } from "@/lib/redact";
 import {
-  WATCHDOG_LABEL,
   WATCHDOG_PATH,
-  formatMT,
-  issueTitle,
-  parseMarker,
-  readFleet,
-  selftestBody,
-  watchdogTick,
+  readAndTick,
+  runSelftest,
+  watchdogRun,
+  type FleetSources,
+  type WatchdogPayload,
+  type YieldPayload,
 } from "@/lib/watchdog";
 
 export const dynamic = "force-dynamic";
@@ -46,50 +52,19 @@ function authorize(request: Request): NextResponse | null {
   return null;
 }
 
-async function tick(gh: GitHubClient, write: boolean) {
-  const [rowsByPath, health, open, closed] = await Promise.all([
-    readFleet(getDb(), CRON_ROUTES),
-    computeCronHealth(),
-    gh.listOpenIssues(),
-    gh.listClosedIssues(),
-  ]);
-  return watchdogTick({
-    routes: CRON_ROUTES,
-    rowsByPath,
-    entries: new Map(health.routes.map((e) => [e.path, e])),
-    listing: [...open, ...closed],
-    writer: write ? gh : null,
-    at: new Date().toISOString(),
-  });
-}
+const sources = (gh: GitHubClient): FleetSources => ({ db: getDb(), routes: CRON_ROUTES, health: computeCronHealth, gh });
 
 const messageOf = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
 
 async function selftest(): Promise<NextResponse> {
-  let step = "token";
-  let issue: number | null = null;
+  let gh: GitHubClient;
   try {
-    const gh = createGitHubClient();
-    step = "label";
-    const labelLanded = await gh.ensureLabel();
-    step = "open";
-    issue = await gh.openIssue(issueTitle(WATCHDOG_PATH, "selftest"), selftestBody(new Date().toISOString()), labelLanded ? [WATCHDOG_LABEL] : []);
-    step = "list";
-    let found = false;
-    for (let tries = 0; tries < 3 && !found; tries++) {
-      if (tries > 0) await new Promise((r) => setTimeout(r, 1_000));
-      const opened = (await gh.listOpenIssues()).find((i) => i.number === issue && i.pull_request == null);
-      found = opened != null && parseMarker(opened.body)?.kind === "selftest";
-    }
-    if (!found) throw new Error(`issue ${issue} isn't in the open listing with the self-test marker`);
-    step = "comment";
-    await gh.comment(issue, `The self-test found this in the open listing by its marker at ${formatMT(new Date().toISOString())} and closes it as *completed*.`);
-    step = "close";
-    await gh.close(issue, "completed");
-    return NextResponse.json({ selftest: "ok", issue, labelLanded });
+    gh = createGitHubClient();
   } catch (e) {
-    return NextResponse.json({ selftest: "failed", step, issue, error: messageOf(e) }, { status: 500 });
+    return NextResponse.json({ selftest: "failed", step: "token", issue: null, error: messageOf(e) }, { status: 500 });
   }
+  const result = await runSelftest(gh);
+  return NextResponse.json(result, { status: result.selftest === "ok" ? 200 : 500 });
 }
 
 export async function GET(request: Request) {
@@ -101,15 +76,19 @@ export async function GET(request: Request) {
 
   if (query.get("dry") === "1") {
     try {
-      const { payload } = await tick(createGitHubClient(), false);
+      const { payload } = await readAndTick(sources(createGitHubClient()), false);
       return NextResponse.json(redactValue(payload));
     } catch (e) {
       return NextResponse.json({ dry: true, error: messageOf(e) }, { status: 500 });
     }
   }
 
-  const result = await wrapCronRoute(WATCHDOG_PATH, async () => {
-    const { payload, chronicErr } = await tick(createGitHubClient(), true);
+  const result = await wrapCronRoute<WatchdogPayload | YieldPayload>(WATCHDOG_PATH, async ({ runId }) => {
+    const { payload, chronicErr } = await watchdogRun(sources(createGitHubClient()), runId);
+    if ("yielded" in payload) {
+      console.log(`[watchdog] yielded to row ${payload.yielded.id}`);
+      return { payload };
+    }
     const count = (op: "open" | "close") => payload.actions.filter((a) => a.op === op).length;
     console.log(
       `[watchdog] watched ${payload.watched}, active ${payload.active.length}, ` +

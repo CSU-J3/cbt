@@ -25,12 +25,22 @@
 // only that line is read:
 //   1. an active condition with an open issue changes nothing;
 //   2. one whose issue was closed as not planned at or after the incident's
-//      start is muted (Corey's mute; the watchdog's own closes are completed);
+//      start is muted (Corey's mute; a run's own closes are completed);
 //   3. one with neither opens an issue;
 //   4. an open issue whose condition isn't active, or whose route left
 //      CRON_ROUTES, gets a comment naming what cleared it and a completed close.
 // Self-test issues sit outside 1 to 4. A run makes at most 10 issue writes (an
 // open is one, a close two), opens before closes, and defers the rest.
+//
+// HO 848. GitHub's open listing showed an issue 13 s after its open on Dec 11,
+// so a run that starts inside that lag can miss the issue the run before it
+// opened, and two runs at once can each open one. A normal run first looks for
+// another watchdog row started inside 2 minutes with a lower id
+// (earlierWatchdogRun); a run that finds one yields to it and makes no GitHub
+// request. The self-test (runSelftest) lists every 3 s, for up to 40 s after
+// its open or 45 s after its start, and closes its own issue as not planned
+// when the listing never shows it (the one close that isn't completed; decide
+// never reads a self-test issue, so it mutes nothing).
 import type { Client } from "@libsql/client";
 import type { CronRoute, CronRouteHealth } from "./cron-health";
 import { redactSecrets } from "./redact";
@@ -489,11 +499,11 @@ export function closeComment(a: CloseAction, ctx: CloseContext): string {
     if (ctx.now) return `${p} is ${ctx.now.kind === "timing-out" ? "timing out" : ctx.now.kind} now, which replaces stale.${tail}`;
     const fresh = ctx.entry?.freshAt;
     const row = fresh ? ctx.rows?.find((r) => r.started_at === fresh) : undefined;
-    if (!fresh) return `Cleared: ${p} no longer reads stale.${tail}`;
-    return `Cleared: ${p} is fresh again, its last success or timeout ${row ? `row ${row.id}, ` : ""}started ${formatMT(fresh)}.${tail}`;
+    if (!fresh) return `${p} no longer reads stale.${tail}`;
+    return `${p} is fresh again, its last success or timeout ${row ? `row ${row.id}, ` : ""}started ${formatMT(fresh)}.${tail}`;
   }
   const r = a.kind === "selftest" ? null : clearingRow(ctx.rows ?? [], a.kind, ctx.threshold);
-  if (!r) return `Cleared: ${p} no longer reads ${a.kind === "timing-out" ? "timing out" : a.kind}.${tail}`;
+  if (!r) return `${p} no longer reads ${a.kind === "timing-out" ? "timing out" : a.kind}.${tail}`;
   return `Cleared by row ${r.id}, \`${r.status}\`, started ${formatMT(r.started_at)}.${tail}`;
 }
 
@@ -511,7 +521,9 @@ export type IssueWriter = {
   ensureLabel(): Promise<boolean>;
   openIssue(title: string, body: string, labels: string[]): Promise<number>;
   comment(issue: number, body: string): Promise<void>;
-  close(issue: number, reason: "completed"): Promise<void>;
+  // A run's closes are completed; the self-test closes its own issue as not
+  // planned when the listing never shows it (HO 848).
+  close(issue: number, reason: "completed" | "not_planned"): Promise<void>;
 };
 
 export type Done = { op: "open" | "close"; route: string; kind: MarkerKind; issue: number | null };
@@ -602,4 +614,182 @@ export async function watchdogTick(args: {
       ...(args.writer ? {} : { dry: true as const }),
     },
   };
+}
+
+// ── The yield (HO 848) ──────────────────────────────────────────────────────
+// Another watchdog row, in any status, started inside WATCHDOG_YIELD_MS with an
+// id below `runId`: HO 778's runInFlight (lib/general-ballot.ts) on this route,
+// elapsed time by julianday against the wall clock that wrote started_at. Ids
+// order the runs, so of two at once the later yields, and the earlier, which
+// reads only ids below its own, never sees it. The listing lagged 13 s and the
+// HO 846 review's two runs started 300 ms apart, so 120 s covers both with
+// room. The started_at bound keeps the read to the window on
+// idx_cron_runs_route_started (every started_at is a toISOString), where the
+// julianday clause alone reads every watchdog row the route has written.
+// A row that shares the run's own started_at is the run's own twin: lib/db.ts's
+// boundedFetch re-sends an INSERT whose answer stalled past 10 s, and
+// startCronRun's started_at is fixed before the send, so a write that landed
+// twice leaves two `running` rows to the millisecond. Two distinct runs don't
+// start in the same millisecond (HO 846's review's were 300 ms apart).
+export const WATCHDOG_YIELD_MS = 120_000;
+
+export type YieldedTo = { id: number; startedAt: string; status: string };
+
+export async function earlierWatchdogRun(db: Store, runId: number): Promise<YieldedTo | null> {
+  const at = new Date().toISOString();
+  const rs = await db.execute({
+    sql: `SELECT id, started_at, status FROM cron_runs
+          WHERE route = ? AND id < ? AND started_at > ?
+            AND (julianday(?) - julianday(started_at)) * 86400000 < ?
+            AND started_at <> (SELECT started_at FROM cron_runs WHERE id = ?)
+          ORDER BY id LIMIT 1`,
+    args: [WATCHDOG_PATH, runId, new Date(Date.parse(at) - WATCHDOG_YIELD_MS).toISOString(), at, WATCHDOG_YIELD_MS, runId],
+  });
+  const row = rs.rows[0];
+  return row ? { id: Number(row.id), startedAt: String(row.started_at), status: String(row.status) } : null;
+}
+
+// ── A run, read and written (HO 848) ────────────────────────────────────────
+
+export type IssueReader = {
+  listOpenIssues(): Promise<IssueListing[]>;
+  listClosedIssues(): Promise<IssueListing[]>;
+};
+
+// What a run reads: the store client, CRON_ROUTES, /api/health's entries
+// (computeCronHealth) and a GitHub client that lists and writes.
+export type FleetSources = {
+  db: Store;
+  routes: readonly CronRoute[];
+  health(): Promise<{ routes: readonly HealthEntry[] }>;
+  gh: IssueReader & IssueWriter;
+};
+
+// One read of every source and one tick: writing for the normal run, and
+// without a writer for ?dry=1.
+export async function readAndTick(src: FleetSources, write: boolean) {
+  const [rowsByPath, health, open, closed] = await Promise.all([
+    readFleet(src.db, src.routes),
+    src.health(),
+    src.gh.listOpenIssues(),
+    src.gh.listClosedIssues(),
+  ]);
+  return watchdogTick({
+    routes: src.routes,
+    rowsByPath,
+    entries: new Map(health.routes.map((e) => [e.path, e])),
+    listing: [...open, ...closed],
+    writer: write ? src.gh : null,
+    at: new Date().toISOString(),
+  });
+}
+
+export type YieldPayload = { yielded: YieldedTo };
+
+// The normal run: the yield, and only without one a GitHub request.
+export async function watchdogRun(
+  src: FleetSources,
+  runId: number,
+): Promise<{ payload: WatchdogPayload | YieldPayload; chronicErr?: string }> {
+  const earlier = await earlierWatchdogRun(src.db, runId);
+  if (earlier) return { payload: { yielded: earlier } };
+  const { payload, chronicErr } = await readAndTick(src, true);
+  return { payload, chronicErr };
+}
+
+// ── The self-test (HO 848) ──────────────────────────────────────────────────
+// It opens `watchdog: self-test`, lists the open issues every 3 s from the
+// open until the listing shows it with the self-test marker, then comments
+// and closes it as completed. The poll ends 40 s after the open (three times
+// the 13 s GitHub took on Dec 11) or 45 s after the self-test began, whichever
+// comes first, which leaves the comment and the close at least 15 s inside the
+// route's maxDuration of 60 while each request answers on its first attempt.
+// The lists keep to the 3 s slots after the open, so one slow list is followed
+// by the next slot's, not a burst. A list that throws counts as one that didn't
+// show the issue. A poll that ends without the issue comments on it, closes it
+// as not planned and answers a failure at `list`, naming how many lists threw
+// and the most recent one's error; a failure at any other step names that step
+// and leaves its issue (if any) open.
+export const SELFTEST_POLL_MS = 3_000;
+export const SELFTEST_AFTER_OPEN_MS = 40_000;
+export const SELFTEST_AFTER_START_MS = 45_000;
+
+export type SelftestOpts = {
+  pollMs?: number;
+  afterOpenMs?: number;
+  afterStartMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+export type SelftestResult =
+  | { selftest: "ok"; issue: number; labelLanded: boolean; listedAfterMs: number }
+  | { selftest: "failed"; step: string; issue: number | null; error: string };
+
+const messageOf = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
+
+export async function runSelftest(
+  gh: IssueWriter & Pick<IssueReader, "listOpenIssues">,
+  opts: SelftestOpts = {},
+): Promise<SelftestResult> {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const pollMs = opts.pollMs ?? SELFTEST_POLL_MS;
+  const began = now();
+  let step = "label";
+  let issue: number | null = null;
+  try {
+    const labelLanded = await gh.ensureLabel();
+    step = "open";
+    issue = await gh.openIssue(
+      issueTitle(WATCHDOG_PATH, "selftest"),
+      selftestBody(new Date(now()).toISOString()),
+      labelLanded ? [WATCHDOG_LABEL] : [],
+    );
+    step = "list";
+    const opened = now();
+    const until = Math.min(opened + (opts.afterOpenMs ?? SELFTEST_AFTER_OPEN_MS), began + (opts.afterStartMs ?? SELFTEST_AFTER_START_MS));
+    let listedAfterMs: number | null = null;
+    let lists = 0;
+    const failed: string[] = [];
+    for (;;) {
+      lists++;
+      let listing: IssueListing[] = [];
+      try {
+        listing = await gh.listOpenIssues();
+      } catch (e) {
+        failed.push(messageOf(e));
+      }
+      const shown = listing.find((i) => i.number === issue && i.pull_request == null);
+      if (shown != null && parseMarker(shown.body)?.kind === "selftest") {
+        listedAfterMs = now() - opened;
+        break;
+      }
+      const t = now();
+      if (t >= until) break;
+      const next = Math.min(opened + (Math.floor((t - opened) / pollMs) + 1) * pollMs, until);
+      await sleep(next - t);
+    }
+    if (listedAfterMs == null) {
+      const waited = Math.round((now() - opened) / 1000);
+      const threw = failed.length > 0 ? ` (${failed.length} of ${lists} lists failed, the last: ${failed[failed.length - 1]})` : "";
+      const missing = `issue ${issue} isn't in the open listing with the self-test marker ${waited} s after its open${threw}`;
+      let cleanup = "comment";
+      try {
+        await gh.comment(issue, `The self-test didn't find this in the open listing within ${waited} s of its open.`);
+        cleanup = "close";
+        await gh.close(issue, "not_planned");
+      } catch (e) {
+        return { selftest: "failed", step, issue, error: `${missing}, and its cleanup failed at ${cleanup} (${messageOf(e)}), so it stays open` };
+      }
+      return { selftest: "failed", step, issue, error: `${missing}; closed as not planned` };
+    }
+    step = "comment";
+    await gh.comment(issue, `The self-test found this in the open listing by its marker at ${formatMT(new Date(now()).toISOString())} and closes it as *completed*.`);
+    step = "close";
+    await gh.close(issue, "completed");
+    return { selftest: "ok", issue, labelLanded, listedAfterMs };
+  } catch (e) {
+    return { selftest: "failed", step, issue, error: messageOf(e) };
+  }
 }
