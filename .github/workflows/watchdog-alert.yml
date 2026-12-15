@@ -1,0 +1,43 @@
+# HO 849 — the watchdog's alert. /api/cron/watchdog opens, comments on and
+# closes its issues with WATCHDOG_GITHUB_TOKEN, a token on Corey's account, so
+# every write is his own activity, which GitHub emails only with *Include your
+# own updates* checked: the self-test's issues #5 (Dec 13) and #6 (Dec 14)
+# reached him neither time. This workflow runs on each issue opened in the repo
+# and comments on a watchdog issue as github-actions[bot], whose @mention of
+# the repo's owner notifies him as any mention does. A comment that fails fails
+# the run, which GitHub reports to the run's triggering account, the issue's
+# opener. A comment made with GITHUB_TOKEN starts no workflow (GitHub's docs,
+# "Triggering a workflow from a workflow"), so the alert can't trigger itself.
+# GitHub runs an `issues` workflow from the default branch's copy. Node
+# built-ins only: no install.
+name: watchdog-alert
+
+on:
+  issues:
+    types: [opened]
+
+# Declaring ANY permissions block drops every other scope to none, so
+# `contents: read` is spelled out beside `issues: write`, as e2e-prod.yml does:
+# the checkout needs it.
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  alert:
+    # CSU-J3/cbt is public, so a stranger can open an issue whose first line is
+    # a marker. Their issue starts no runner: the job runs only for the
+    # associations lib/watchdog.ts trusts.
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # The event reaches the script through GITHUB_EVENT_PATH, never through a
+      # `${{ }}` in a `run:`, so no issue text reaches a shell.
+      - name: Mention the repo's owner on a watchdog issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/watchdog-alert.mjs
