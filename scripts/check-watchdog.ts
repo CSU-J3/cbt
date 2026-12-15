@@ -3,9 +3,10 @@
 // .github/workflows/watchdog-alive.yml). No network, no store and no secret: the
 // SQL runs against an in-memory SQLite built from scripts/migrate.ts's own
 // cron_runs DDL (as check:rollover's case 5 does), the GitHub client against a
-// stub fetch, and the credentials are fake values set in this process. The five
+// stub fetch, and the credentials are fake values set in this process. The six
 // cases (docs/handoffs/846-cron-watchdog.md § 2; case 5,
-// docs/handoffs/848-watchdog-hardening.md § 2):
+// docs/handoffs/848-watchdog-hardening.md § 2; case 6,
+// docs/handoffs/849-watchdog-alert.md § 2):
 //   1. the conditions: a daily route's lone error reads failing and a sub-daily
 //      route's doesn't until its second in a row; orphaned counts as error; a
 //      success or timeout between two errors breaks the run; two timeouts in a
@@ -60,7 +61,37 @@
 //      `success` and fails `timeout`, `error`, `running`, a missing entry, an
 //      unhealthy one, a body that isn't JSON and a two-line health error, each
 //      on one line; no line of closeComment's output opens on a word and a
-//      colon.
+//      colon;
+//   6. the alert (HO 849), scripts/watchdog-alert.mjs and its workflow: decide
+//      answers § 1.A's sentence for each of CRON_ROUTES' 19 paths in each of
+//      the four kinds by OWNER, MEMBER and COLLABORATOR, and skips each of
+//      the same 76 events by NONE, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR,
+//      FIRST_TIMER, MANNEQUIN and a missing association, with the marker on
+//      the second line, as edited, labeled or reopened, and carrying
+//      pull_request, and one event with a backtick in the route, an unknown
+//      kind or an empty body; an event with no issue, a bad owner or repo, or
+//      an issue number of 0 or 1.5 fails; its marker reading equals
+//      parseMarker's and its trust reading watchdogIssues' on every input
+//      (each association on all 76 markers); each comment holds one `@`, at
+//      index 0 with the owner and
+//      a comma, and the route in one code span (the self-test's sentence names
+//      no route, so it holds none), and `@someone`, a backtick and `#12`
+//      planted in the title and body reach none; postComment, on a stub fetch,
+//      sends one POST with the four headers, a timeout signal and { body },
+//      two on a 502 then a 201 (the retry on the shortened delay), and throws
+//      two 502s, two stalls (each aborted on the shortened timeout), two
+//      network failures and a 422 with the path and the status or error name
+//      and no token, header or body, and on real timers its defaults abort a
+//      stall at 8 s and retry 2 s later; importing the script runs no main(),
+//      and run as the entry point on a stub on 127.0.0.1 a stranger's event
+//      skips with the stub silent, a watchdog event posts once and prints its
+//      mention, two 502s exit 1 on the FAIL line with the POSTs 2 s apart, and
+//      a missing token or event file exits 1 with the stub silent; the
+//      workflow, read with js-yaml, runs on `issues` `[opened]` alone, holds
+//      `contents: read` and `issues: write` alone, runs its one job for the
+//      three associations with no permissions of its own, runs checkout and
+//      then the script with GITHUB_TOKEN from github.token and nothing else,
+//      and holds no `${{` in a `run:`.
 //
 // THE CONTROLS. A case passes only if every check holds on the tree AND every
 // mutant the handoff names reads red on at least one check, each mutant its own
@@ -88,12 +119,32 @@
 // yield's query, a run that doesn't yield made GitHub calls on the recording
 // client, the fake clock's self-test listed, importing the dead-man ran no
 // main() while running it as the entry point did, and the copy mutant changed
-// a line.
+// a line. Case 6's mutants compose the script's exports with one change each:
+// a decide handed every association as OWNER, one that hands a self-test's
+// event OWNER alone (the review's: a trust check that depends on the kind),
+// one handed the first marker line found anywhere moved to the top, and one
+// handed every action as `opened`; a
+// comment with the issue's title appended (alertBody takes no title, so the
+// title joins after it); a client whose first 2xx comes back as a 503, so its
+// own retry posts again, and one whose error carries the Authorization header;
+// and four workflow texts, with `types: [opened, labeled]`, with a `run:`
+// echoing `${{ github.event.issue.title }}`, with the job's `if` removed, and
+// (the review's) with `permissions: write-all` on the job.
+// Its controls: the script's three mirrors read as lib/watchdog.ts's source
+// does and its decide read every input as parseMarker and watchdogIssues, the
+// stub on 127.0.0.1 logged the watchdog event's POST, the entry-point runs
+// printed where the import printed nothing, each composition changed an input
+// or an answer, and each workflow mutant changed the text. The entry-point
+// runs write their event files in a directory of their own under .cache/
+// (gitignored, mkdtemp's `check-watchdog-849-` prefix) and remove it.
 //
 //   npm run check:watchdog
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { createClient, type Client } from "@libsql/client";
+import { load as loadYaml } from "js-yaml";
 import { CRON_ROUTES, type CronRoute } from "../lib/cron-health";
 import {
   createGitHubClient,
@@ -1327,6 +1378,530 @@ async function case5(v: C5, isHere: boolean): Promise<Check[]> {
   return checks;
 }
 
+// ── 6. The alert (HO 849) ───────────────────────────────────────────────────
+// scripts/watchdog-alert.mjs, imported here with console.log watched and the
+// runner's two inputs unset: a main() run at import would print its FAIL line
+// and set process.exitCode, ahead of any request.
+delete process.env.GITHUB_EVENT_PATH;
+delete process.env.GITHUB_TOKEN;
+const alertImport = { printed: [] as string[], exitBefore: process.exitCode, exitAfter: process.exitCode };
+const alert = await (async () => {
+  const log = console.log;
+  console.log = (...a: unknown[]) => void alertImport.printed.push(a.map(String).join(" "));
+  try {
+    return await import("./watchdog-alert.mjs");
+  } finally {
+    console.log = log;
+  }
+})();
+alertImport.exitAfter = process.exitCode;
+
+// A fake token for the alert, at least redactSecrets' 8 characters.
+const ALERT_TOKEN = "fake-actions-token-849-check";
+type Decision =
+  | { act: "comment"; owner: string; repo: string; number: number; route: string; kind: string; body: string }
+  | { act: "skip"; number: number | null; reason: string }
+  | { act: "fail"; why: string };
+type AlertIssue = { number: number; title: string; body: string | null; author_association?: string; pull_request?: unknown };
+type AlertEvent = { action: string; issue: AlertIssue; repository: { name: string; owner: { login: string } } };
+// An `issues` event as GitHub writes one: opened, by OWNER, on CSU-J3/cbt, issue 7, unless told otherwise
+// (an association of null leaves the field out).
+const alertEvent = (body: string | null, over: { action?: string; association?: string | null; pr?: boolean; title?: string } = {}): AlertEvent => {
+  const issue: AlertIssue = { number: 7, title: over.title ?? "watchdog: /api/cron/nominations failing", body };
+  if (over.association !== null) issue.author_association = over.association ?? "OWNER";
+  if (over.pr) issue.pull_request = { url: "https://api.github.com/repos/CSU-J3/cbt/pulls/7" };
+  return { action: over.action ?? "opened", issue, repository: { name: "cbt", owner: { login: "CSU-J3" } } };
+};
+// § 1.A's four sentences, written out.
+const SENTENCE = (kind: string, r: string): string =>
+  kind === "failing"
+    ? `@CSU-J3, \`${r}\` is failing, and the watchdog opened this issue for it.`
+    : kind === "timing-out"
+      ? `@CSU-J3, \`${r}\` keeps timing out, and the watchdog opened this issue for it.`
+      : kind === "stale"
+        ? `@CSU-J3, \`${r}\` has gone stale, and the watchdog opened this issue for it.`
+        : "@CSU-J3, the watchdog's self-test opened this issue, and this mention is the alert it tests.";
+
+type PostOpts = { base: string; owner: string; repo: string; number: number; body: string; token: string; fetchImpl?: typeof fetch; timeoutMs?: number; retryDelayMs?: number };
+type C6 = { decide(e: AlertEvent): Decision; post(o: PostOpts): Promise<number>; workflow: string };
+const ALERT_WF = ".github/workflows/watchdog-alert.yml";
+const alertWorkflow = existsSync(ALERT_WF) ? readFileSync(ALERT_WF, "utf8") : "";
+const here6: C6 = {
+  decide: (e) => alert.decide(e) as Decision,
+  post: (o) => alert.postComment(o) as Promise<number>,
+  workflow: alertWorkflow,
+};
+
+const c6Seen = { trusted: 0, selftestTrusted: 0, movedMarker: 0, action: 0, title: 0, retried201: 0, wfTypes: 0, wfRun: 0, wfIf: 0, wfJobPerms: 0, mirrorsHoldHere: false, stubPosts: 0, entryPrinted: 0 };
+const workflowMutant = (name: string, from: string | RegExp, to: string, seen: "wfTypes" | "wfRun" | "wfIf" | "wfJobPerms"): { name: string; impl: C6 } => {
+  const text = alertWorkflow.replace(from, to);
+  if (text !== alertWorkflow) c6Seen[seen]++;
+  return { name, impl: { ...here6, workflow: text } };
+};
+const mutants6: { name: string; impl: C6 }[] = [
+  {
+    name: "trust every association",
+    impl: {
+      ...here6,
+      decide: (e) => {
+        if (e.issue == null) return here6.decide(e); // the no-issue failure input: nothing to rewrite
+        if (e.issue.author_association !== "OWNER") c6Seen.trusted++;
+        return here6.decide({ ...e, issue: { ...e.issue, author_association: "OWNER" } });
+      },
+    },
+  },
+  {
+    // Not one the handoff names: the review's, a trust check that depends on the kind.
+    name: "exempt the self-test from the trust check",
+    impl: {
+      ...here6,
+      decide: (e) => {
+        if (e.issue == null || parseMarker(e.issue.body)?.kind !== "selftest") return here6.decide(e);
+        if (e.issue.author_association !== "OWNER") c6Seen.selftestTrusted++;
+        return here6.decide({ ...e, issue: { ...e.issue, author_association: "OWNER" } });
+      },
+    },
+  },
+  {
+    name: "read the marker from any line",
+    impl: {
+      ...here6,
+      decide: (e) => {
+        if (e.issue == null) return here6.decide(e);
+        const lines = (e.issue.body ?? "").split(/\r?\n/);
+        const at = lines.findIndex((l) => MARKER_LINE.test(l.trimEnd()));
+        if (at <= 0) return here6.decide(e);
+        c6Seen.movedMarker++;
+        return here6.decide({ ...e, issue: { ...e.issue, body: [lines[at]!, ...lines.filter((_, i) => i !== at)].join("\n") } });
+      },
+    },
+  },
+  {
+    name: "answer every action",
+    impl: {
+      ...here6,
+      decide: (e) => {
+        if (e.action !== "opened") c6Seen.action++;
+        return here6.decide({ ...e, action: "opened" });
+      },
+    },
+  },
+  {
+    name: "append the issue's title to the comment",
+    impl: {
+      ...here6,
+      decide: (e) => {
+        const d = here6.decide(e);
+        if (d.act !== "comment") return d;
+        c6Seen.title++;
+        return { ...d, body: `${d.body} ${e.issue?.title}` };
+      },
+    },
+  },
+  {
+    // The client's own retry, handed a 2xx as one it retries: the stub answers the first POST 201.
+    name: "retry a 201",
+    impl: {
+      ...here6,
+      post: (o) => {
+        let first = true;
+        const inner = o.fetchImpl ?? fetch;
+        const fetchImpl = (async (u: string | URL | Request, i?: RequestInit) => {
+          const r = await inner(u, i);
+          if (first && r.ok) {
+            first = false;
+            c6Seen.retried201++;
+            return new Response(null, { status: 503 });
+          }
+          first = false;
+          return r;
+        }) as typeof fetch;
+        return here6.post({ ...o, fetchImpl });
+      },
+    },
+  },
+  {
+    name: "put the Authorization header in the error",
+    impl: {
+      ...here6,
+      post: async (o) => {
+        try {
+          return await here6.post(o);
+        } catch (e) {
+          throw new Error(`${(e as Error).message} (Authorization: Bearer ${o.token})`);
+        }
+      },
+    },
+  },
+  workflowMutant("types: [opened, labeled]", "types: [opened]", "types: [opened, labeled]", "wfTypes"),
+  workflowMutant("a run: echoing the issue's title", "run: node scripts/watchdog-alert.mjs", 'run: echo "${{ github.event.issue.title }}" && node scripts/watchdog-alert.mjs', "wfRun"),
+  workflowMutant("the job's if removed", /^[ \t]*if: .*\r?\n/m, "", "wfIf"),
+  // Not one the handoff names: the review's, a job-level block that replaces the workflow's for the job.
+  workflowMutant("permissions: write-all on the job", /^( {2}alert:)(\r?\n)/m, "$1$2    permissions: write-all$2", "wfJobPerms"),
+];
+
+// A stub of GitHub's comment endpoint on 127.0.0.1, answering the statuses in turn (then 500).
+type StubHit = { method: string; url: string; authorization: string | null; userAgent: string | null; body: string; at: number };
+async function alertStub(statuses: number[]): Promise<{ url: string; hits: StubHit[]; close: () => Promise<void> }> {
+  const hits: StubHit[] = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
+    req.on("end", () => {
+      hits.push({ method: req.method ?? "", url: req.url ?? "", authorization: req.headers.authorization ?? null, userAgent: req.headers["user-agent"] ?? null, body: raw, at: Date.now() });
+      const status = statuses[hits.length - 1] ?? 500;
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(status === 201 ? { id: 1, body: "stub" } : { message: `stub ${status}` }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    hits,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+// The script as watchdog-alert.yml runs it, from the repo root, spawned asynchronously: a synchronous spawn
+// would block the event loop the stub answers on. Its env is the runner's three inputs, PATH and (on
+// Windows) SystemRoot, nothing else. An event of null writes no file (the path then names none), and
+// token false leaves GITHUB_TOKEN out.
+function runAlert(event: AlertEvent | null, apiUrl: string, file: string, token = true): Promise<{ code: number | null; out: string; err: string }> {
+  if (event) writeFileSync(file, JSON.stringify(event));
+  return new Promise((resolve) => {
+    const env = {
+      PATH: process.env.PATH,
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      GITHUB_EVENT_PATH: file,
+      ...(token ? { GITHUB_TOKEN: ALERT_TOKEN } : {}),
+      GITHUB_API_URL: apiUrl,
+    };
+    const child = spawn(process.execPath, ["scripts/watchdog-alert.mjs"], { env: env as unknown as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c: Buffer) => (out += c.toString("utf8")));
+    child.stderr.on("data", (c: Buffer) => (err += c.toString("utf8")));
+    const kill = setTimeout(() => child.kill(), 20_000);
+    child.on("close", (code) => {
+      clearTimeout(kill);
+      resolve({ code, out: out.trim(), err: err.trim() });
+    });
+  });
+}
+
+const PATH7 = "/repos/CSU-J3/cbt/issues/7/comments";
+const NOMINATIONS_FAILING = SENTENCE("failing", NOMINATIONS.path);
+
+async function case6(v: C6, isHere: boolean): Promise<Check[]> {
+  const checks: Check[] = [];
+  const kinds: MarkerKind[] = ["failing", "timing-out", "stale", "selftest"];
+  const base = marker(NOMINATIONS.path, "failing");
+
+  // The comment, for each path, kind and trusted association.
+  const comments: { kind: string; route: string; body: string }[] = [];
+  {
+    const bad: string[] = [];
+    for (const r of CRON_ROUTES)
+      for (const k of kinds)
+        for (const a of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+          const d = v.decide(alertEvent(`${marker(r.path, k)}\n\nThe body.`, { association: a }));
+          if (d.act === "comment") comments.push({ kind: k, route: r.path, body: d.body });
+          const ok = d.act === "comment" && d.owner === "CSU-J3" && d.repo === "cbt" && d.number === 7 && d.route === r.path && d.kind === k && d.body === SENTENCE(k, r.path);
+          if (!ok) bad.push(`${r.path} ${k} ${a}: ${JSON.stringify(d)}`);
+        }
+    checks.push({
+      what: `the comment for each of CRON_ROUTES' 19 paths in each of the four kinds, by OWNER, MEMBER and COLLABORATOR`,
+      ok: CRON_ROUTES.length === 19 && comments.length === 228 && bad.length === 0,
+      note: bad.length ? `${bad.length} wrong, the first: ${bad[0]}` : `${comments.length} comments`,
+    });
+  }
+
+  // The skips: each of the same 76 events (19 paths, four kinds) with one thing changed, then three bodies
+  // that hold no marker.
+  const NO_MARKER = "no marker on the first line";
+  const markers = CRON_ROUTES.flatMap((r) => kinds.map((k) => marker(r.path, k)));
+  const UNTRUSTED = ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN"];
+  const perEvent: [string, (m: string) => AlertEvent, string][] = [
+    ...UNTRUSTED.map((a): [string, (m: string) => AlertEvent, string] => [`by ${a}`, (m) => alertEvent(`${m}\n\nThe body.`, { association: a }), `author ${a}`]),
+    ["with no association", (m) => alertEvent(`${m}\n\nThe body.`, { association: null }), "author missing"],
+    ["with the marker on the second line", (m) => alertEvent(`A note first.\n${m}`), NO_MARKER],
+    ["edited", (m) => alertEvent(m, { action: "edited" }), "not opened (edited)"],
+    ["labeled", (m) => alertEvent(m, { action: "labeled" }), "not opened (labeled)"],
+    ["reopened", (m) => alertEvent(m, { action: "reopened" }), "not opened (reopened)"],
+    ["carrying pull_request", (m) => alertEvent(m, { pr: true }), "a pull request"],
+  ];
+  for (const [what, make, reason] of perEvent) {
+    const bad = markers.map((m) => ({ m, d: v.decide(make(m)) })).filter(({ d }) => !(d.act === "skip" && d.reason === reason && d.number === 7));
+    checks.push({
+      what: `each of the 76 events ${what} is skipped as \`${reason}\``,
+      ok: markers.length === 76 && bad.length === 0,
+      note: bad.length ? `${bad.length} not, the first: ${bad[0]!.m} ${JSON.stringify(bad[0]!.d)}` : "76 skipped",
+    });
+  }
+  const oneBody: [string, AlertEvent, string][] = [
+    ["with a backtick in the route", alertEvent("<!-- watchdog route=/api/cron/x`@victim`#2 kind=failing -->"), NO_MARKER],
+    ["of an unknown kind", alertEvent("<!-- watchdog route=/api/cron/nominations kind=broken -->"), NO_MARKER],
+    ["with an empty body", alertEvent(""), NO_MARKER],
+  ];
+  for (const [what, e, reason] of oneBody) {
+    const d = v.decide(e);
+    checks.push({ what: `an event ${what} is skipped as \`${reason}\``, ok: d.act === "skip" && d.reason === reason && d.number === 7, note: JSON.stringify(d) });
+  }
+
+  // The failures the build adds (§ 1.A names the owner's and the repo's): a payload GitHub wrote that
+  // doesn't read as GitHub's.
+  {
+    const repository = { name: "cbt", owner: { login: "CSU-J3" } };
+    const fails: [string, unknown, string][] = [
+      ["an opened event with no issue", { action: "opened", repository }, "the event holds no issue"],
+      ["an owner `a b`", { ...alertEvent(base), repository: { name: "cbt", owner: { login: "a b" } } }, "the event's repository owner isn't a GitHub login"],
+      ["a repo `c b t`", { ...alertEvent(base), repository: { name: "c b t", owner: { login: "CSU-J3" } } }, "the event's repository name isn't a GitHub repository name"],
+      ["issue number 0", { ...alertEvent(base), issue: { ...alertEvent(base).issue, number: 0 } }, "the event's issue number isn't a positive integer"],
+      ["issue number 1.5", { ...alertEvent(base), issue: { ...alertEvent(base).issue, number: 1.5 } }, "the event's issue number isn't a positive integer"],
+    ];
+    const bad = fails.map(([what, e, why]) => ({ what, why, d: v.decide(e as AlertEvent) })).filter(({ why, d }) => !(d.act === "fail" && d.why === why));
+    checks.push({ what: "no issue, a bad owner, a bad repo and issue numbers 0 and 1.5 each fail with their reason", ok: bad.length === 0, note: bad.map((b) => `${b.what}: ${JSON.stringify(b.d)}`).join(" | ") });
+  }
+
+  // The mirrors on every input: the marker reading equals parseMarker's, and the trust reading watchdogIssues'.
+  {
+    const bodies: (string | null)[] = [
+      ...comments.filter((_, i) => i % 3 === 0).map((c) => `${marker(c.route, c.kind as MarkerKind)}\n\nThe body.`),
+      `A note first.\n${base}`,
+      "<!-- watchdog route=/api/cron/x`@victim`#2 kind=failing -->",
+      `${marker("/api/x", "failing")}\r\nwindows line ends`,
+      `${base}   \ntrailing spaces`,
+      `  ${base}`,
+      "<!-- watchdog route=/api/cron/nominations kind=broken -->",
+      "<!-- watchdog route=/api/cron/nominations kind=FAILING -->",
+      "<!-- watchdog route=/api/cron/a@b kind=failing -->",
+      "plain text",
+      "",
+      null,
+    ];
+    const markerBad: string[] = [];
+    for (const b of bodies) {
+      const d = v.decide(alertEvent(b));
+      const mine = d.act === "comment" ? { route: d.route, kind: d.kind } : d.act === "skip" && d.reason === NO_MARKER ? null : `other: ${JSON.stringify(d)}`;
+      if (JSON.stringify(mine) !== JSON.stringify(parseMarker(b))) markerBad.push(`${JSON.stringify(b)} reads ${JSON.stringify(mine)}`);
+    }
+    const trustBad: string[] = [];
+    const associations: (string | null)[] = ["OWNER", "MEMBER", "COLLABORATOR", "NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "owner", "", null];
+    for (const a of associations)
+      for (const m of markers) {
+        const body = `${m}\n\nThe body.`;
+        const d = v.decide(alertEvent(body, { association: a }));
+        const lib = watchdogIssues([{ number: 7, state: "open", body, ...(a === null ? {} : { author_association: a }) }]).length === 1;
+        if ((d.act === "comment") !== lib) trustBad.push(`${JSON.stringify(a)} on ${m} comments ${d.act === "comment"}, watchdogIssues ${lib}`);
+      }
+    checks.push({ what: `the marker reading equals parseMarker's on every body (${bodies.length})`, ok: markerBad.length === 0, note: markerBad.slice(0, 2).join(" | ") });
+    checks.push({ what: `the trust reading equals watchdogIssues' on every association, each on the 76 markers (${associations.length * markers.length})`, ok: trustBad.length === 0, note: trustBad.slice(0, 2).join(" | ") });
+    if (isHere) c6Seen.mirrorsHoldHere = markerBad.length === 0 && trustBad.length === 0;
+  }
+
+  // The comment's shape: one `@`, at index 0, the owner and a comma; the route in one code span (the
+  // self-test's sentence names no route, so it holds no code span).
+  {
+    const bad = comments.filter((c) => {
+      const ats = (c.body.match(/@/g) ?? []).length;
+      const ticks = (c.body.match(/`/g) ?? []).length;
+      const span = /`([^`]*)`/.exec(c.body)?.[1];
+      const routeOk = c.kind === "selftest" ? ticks === 0 : ticks === 2 && span === c.route;
+      return !(ats === 1 && c.body.startsWith("@CSU-J3,") && routeOk);
+    });
+    checks.push({ what: "each comment holds one `@`, at index 0 with the owner and a comma, and the route in one code span", ok: comments.length === 228 && bad.length === 0, note: bad.length ? bad[0]!.body : "" });
+  }
+  {
+    const planted = "@someone `tick` #12";
+    const outs = (["failing", "selftest"] as MarkerKind[]).map((k) => v.decide(alertEvent(`${marker(NOMINATIONS.path, k)}\n${planted}`, { title: `watchdog: ${planted}` })));
+    checks.push({
+      what: "with `@someone`, a backtick and `#12` planted in the title and the body, none reaches the comment",
+      ok: outs.every((d) => d.act === "comment" && !/@someone|#12|tick/.test(d.body) && (d.body.match(/@/g) ?? []).length === 1 && (d.body.match(/`/g) ?? []).length === (d.kind === "selftest" ? 0 : 2)),
+      note: outs.map((d) => (d.act === "comment" ? d.body : d.act)).join(" | "),
+    });
+  }
+
+  // postComment on a stub fetch, its timeout and delay shortened through its options.
+  const posting = async (answers: Answer[]) => {
+    const s = stubFetch(answers);
+    try {
+      const status = await v.post({ base: STUB, owner: "CSU-J3", repo: "cbt", number: 7, body: NOMINATIONS_FAILING, token: ALERT_TOKEN, fetchImpl: s.fetchImpl, timeoutMs: 100, retryDelayMs: 5 });
+      return { status, calls: s.calls, err: null as string | null };
+    } catch (e) {
+      return { status: null, calls: s.calls, err: (e as Error).message };
+    }
+  };
+  const clean = (m: string | null) => m != null && !m.includes(ALERT_TOKEN) && !/Bearer|Authorization|stub \d|is failing/.test(m);
+  {
+    const r = await posting([201]);
+    const c = r.calls[0];
+    const h = c?.headers ?? {};
+    let sent: unknown = null;
+    try {
+      sent = JSON.parse(c?.body ?? "");
+    } catch {
+      sent = null;
+    }
+    checks.push({
+      what: `a 201 sends one POST to ${PATH7} with the four headers, a timeout signal and { body }`,
+      ok:
+        r.status === 201 && r.calls.length === 1 && c?.url === `${STUB}${PATH7}` && c.method === "POST" && c.signal &&
+        h.authorization === `Bearer ${ALERT_TOKEN}` && h.accept === "application/vnd.github+json" && h["x-github-api-version"] === "2022-11-28" && h["user-agent"] === "cbt-watchdog-alert" &&
+        h["content-type"] === "application/json" && JSON.stringify(sent) === JSON.stringify({ body: NOMINATIONS_FAILING }),
+      note: `${r.calls.length} sent, ${r.err ?? r.status}`,
+    });
+  }
+  {
+    const r = await posting([502, 201]);
+    const gap = (r.calls[1]?.at ?? 0) - (r.calls[0]?.at ?? 0);
+    checks.push({ what: "a 502 and then a 201 send two, the retry on the shortened delay", ok: r.status === 201 && r.calls.length === 2 && gap < 1_000, note: `${r.calls.length} sent ${gap} ms apart, ${r.err ?? r.status}` });
+  }
+  {
+    const r = await posting([502, 502]);
+    checks.push({ what: `two 502s throw \`GitHub POST ${PATH7} answered 502\`, with no token, header or body`, ok: r.calls.length === 2 && r.err === `GitHub POST ${PATH7} answered 502` && clean(r.err), note: r.err ?? "" });
+  }
+  {
+    const r = await posting(["stall", "stall"]);
+    checks.push({
+      what: "two stalls each abort on the shortened timeout signal and throw `failed (TimeoutError)`",
+      ok: r.calls.length === 2 && r.calls.every((c) => c.signal && c.abortedAt != null && c.abortedAt - c.at < 1_000) && r.err === `GitHub POST ${PATH7} failed (TimeoutError)` && clean(r.err),
+      note: `${r.err ?? ""}, aborted ${r.calls.map((c) => (c.abortedAt ?? 0) - c.at).join(" and ")} ms in`,
+    });
+  }
+  {
+    const r = await posting(["throw", "throw"]);
+    checks.push({ what: "two network failures throw the error's name alone", ok: r.calls.length === 2 && r.err === `GitHub POST ${PATH7} failed (TypeError)` && clean(r.err), note: r.err ?? "" });
+  }
+  {
+    const r = await posting([422]);
+    checks.push({ what: "a 422 sends one and throws", ok: r.calls.length === 1 && r.err === `GitHub POST ${PATH7} answered 422` && clean(r.err), note: r.err ?? "" });
+  }
+
+  // The script as the entry point, on a stub on 127.0.0.1 (the tree's only: a mutant here is in-process).
+  if (isHere) {
+    checks.push({
+      what: "importing the script ran no main(): it printed nothing and left process.exitCode as it was",
+      ok: alertImport.printed.length === 0 && alertImport.exitAfter === alertImport.exitBefore,
+      note: `printed ${alertImport.printed.length} lines, exitCode ${alertImport.exitBefore ?? "unset"} then ${alertImport.exitAfter ?? "unset"}`,
+    });
+    // postComment's defaults on real timers (about 10 s, beside the runs below): a stalled first attempt
+    // aborts at the 8 s timeout, and the retry follows 2 s later.
+    const defaults = (async () => {
+      const s = stubFetch(["stall", 201]);
+      const t0 = Date.now();
+      const status = await v.post({ base: STUB, owner: "CSU-J3", repo: "cbt", number: 7, body: NOMINATIONS_FAILING, token: ALERT_TOKEN, fetchImpl: s.fetchImpl }).catch(() => null);
+      return { status, abortMs: (s.calls[0]?.abortedAt ?? 0) - t0, gapMs: (s.calls[1]?.at ?? 0) - (s.calls[0]?.abortedAt ?? 0), calls: s.calls.length };
+    })();
+    // Each run's event files sit in a directory of its own, so two checks in one checkout can't remove each other's.
+    mkdirSync(".cache", { recursive: true });
+    const dir = mkdtempSync(".cache/check-watchdog-849-");
+    try {
+      const entry = async (what: string, event: AlertEvent | null, statuses: number[], name: string, token = true) => {
+        const stub = await alertStub(statuses);
+        const r = await runAlert(event, stub.url, `${dir}/${name}.json`, token);
+        await stub.close();
+        if (r.out) c6Seen.entryPrinted++;
+        return { r, hits: stub.hits, what };
+      };
+      {
+        const { r, hits } = await entry("stranger", alertEvent(base, { association: "NONE" }), [201], "stranger");
+        checks.push({
+          what: "a stranger's event prints its skip and exits 0, the stub silent",
+          ok: r.code === 0 && r.out === "watchdog-alert: skip #7 (author NONE)" && r.err === "" && hits.length === 0,
+          note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub`,
+        });
+      }
+      {
+        const { r, hits } = await entry("watchdog", alertEvent(base), [201], "watchdog");
+        c6Seen.stubPosts += hits.length;
+        const hit = hits[0];
+        checks.push({
+          what: "a watchdog event prints its mention line and exits 0, one POST on the stub",
+          ok:
+            r.code === 0 && r.out === "watchdog-alert: mentioned CSU-J3 on #7 (failing /api/cron/nominations)" && r.err === "" && hits.length === 1 &&
+            hit?.method === "POST" && hit.url === PATH7 && hit.authorization === `Bearer ${ALERT_TOKEN}` && hit.userAgent === "cbt-watchdog-alert" && hit.body === JSON.stringify({ body: NOMINATIONS_FAILING }),
+          note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub`,
+        });
+      }
+      {
+        const { r, hits } = await entry("502 twice", alertEvent(base), [502, 502], "fail");
+        const gap = (hits[1]?.at ?? 0) - (hits[0]?.at ?? 0);
+        checks.push({
+          what: "a stub answering 502 twice exits 1 with its FAIL line, the two POSTs the default 2 s apart",
+          ok: r.code === 1 && r.out === `watchdog-alert: FAIL GitHub POST ${PATH7} answered 502` && !r.out.includes(ALERT_TOKEN) && hits.length === 2 && gap >= 1_900 && gap < 3_000,
+          note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub ${gap} ms apart`,
+        });
+      }
+      {
+        const noToken = await entry("no token", alertEvent(base), [201], "no-token", false);
+        const noFile = await entry("no event file", null, [201], "missing");
+        checks.push({
+          what: "with no GITHUB_TOKEN, and with no event file, it exits 1 on its FAIL line ahead of any request",
+          ok:
+            noToken.r.code === 1 && noToken.r.out === "watchdog-alert: FAIL GITHUB_TOKEN is not set" && noToken.hits.length === 0 &&
+            noFile.r.code === 1 && noFile.r.out === "watchdog-alert: FAIL the event file didn't read as JSON (ENOENT)" && noFile.hits.length === 0,
+          note: `${JSON.stringify(noToken.r.out)} (${noToken.hits.length} on the stub); ${JSON.stringify(noFile.r.out)} (${noFile.hits.length})`,
+        });
+      }
+      const d = await defaults;
+      checks.push({
+        what: "postComment's defaults, measured: a stalled first attempt aborts at 8 s and the retry follows 2 s later",
+        ok: d.status === 201 && d.calls === 2 && d.abortMs >= 7_900 && d.abortMs < 9_000 && d.gapMs >= 1_900 && d.gapMs < 3_000,
+        note: `aborted at ${d.abortMs} ms, retried ${d.gapMs} ms later, answered ${d.status}`,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // The workflow, read with js-yaml.
+  {
+    let wf: Record<string, unknown> | null = null;
+    try {
+      wf = loadYaml(v.workflow) as Record<string, unknown> | null;
+    } catch {
+      wf = null;
+    }
+    type Step = { name?: string; uses?: string; run?: string; env?: Record<string, unknown> };
+    type Job = { if?: string; "runs-on"?: string; "timeout-minutes"?: number; steps?: Step[] };
+    const jobs = (wf?.jobs ?? {}) as Record<string, Job>;
+    const steps = Object.values(jobs).flatMap((j) => j.steps ?? []);
+    const job = jobs.alert;
+    const list = /^contains\(fromJSON\('(\[[^\]]*\])'\), github\.event\.issue\.author_association\)$/.exec(job?.if ?? "")?.[1];
+    let named: string[] = [];
+    try {
+      named = list ? (JSON.parse(list) as string[]) : [];
+    } catch {
+      named = [];
+    }
+    checks.push({ what: "the workflow's one trigger is `issues` with `types: [opened]`", ok: JSON.stringify(wf?.on) === JSON.stringify({ issues: { types: ["opened"] } }), note: JSON.stringify(wf?.on) });
+    checks.push({ what: "its whole permissions are `contents: read` and `issues: write`", ok: JSON.stringify(wf?.permissions) === JSON.stringify({ contents: "read", issues: "write" }), note: JSON.stringify(wf?.permissions) });
+    // The job's keys and each step's keys exactly, so a job-level permissions block (it replaces the
+    // workflow's for the job) or a checkout input can't slip in beside them (the review's finding).
+    const keys = (o: object | undefined) => Object.keys(o ?? {}).sort().join(",");
+    checks.push({
+      what: "its one job, `alert`, runs only for OWNER, MEMBER and COLLABORATOR, with a 5-minute timeout and no permissions of its own",
+      ok:
+        Object.keys(jobs).join(",") === "alert" && keys(job) === "if,runs-on,steps,timeout-minutes" &&
+        JSON.stringify([...named].sort()) === JSON.stringify(["COLLABORATOR", "MEMBER", "OWNER"]) && job?.["timeout-minutes"] === 5 && job?.["runs-on"] === "ubuntu-latest",
+      note: `${job?.if ?? "no if"}; keys ${keys(job)}`,
+    });
+    checks.push({
+      what: "its steps are actions/checkout@v5, then `node scripts/watchdog-alert.mjs` with GITHUB_TOKEN from github.token, and nothing else",
+      ok:
+        steps.length === 2 && keys(steps[0]) === "name,uses" && steps[0]?.uses === "actions/checkout@v5" &&
+        keys(steps[1]) === "env,name,run" && steps[1]?.run === "node scripts/watchdog-alert.mjs" && JSON.stringify(steps[1]?.env) === JSON.stringify({ GITHUB_TOKEN: "${{ github.token }}" }),
+      note: steps.map((s) => `${s.uses ?? s.run} (${keys(s)})`).join(" | "),
+    });
+    checks.push({ what: "no `run:` holds `${{`", ok: wf != null && steps.length > 0 && steps.every((s) => !(s.run ?? "").includes("${{")), note: steps.filter((s) => (s.run ?? "").includes("${{")).map((s) => s.run).join(" | ") });
+  }
+  return checks;
+}
+
 // ── The run ─────────────────────────────────────────────────────────────────
 async function runCase<T>(name: string, here: T, mutants: { name: string; impl: T }[], run: (v: T, isHere: boolean) => Promise<Check[]>, controls: () => Control[]) {
   const hereChecks = await run(here, true);
@@ -1390,6 +1965,26 @@ await runCase("5. the hardening", here5, mutants5, case5, () => [
   },
   { what: `the copy mutant changed a line (${c5Seen.copyChanged})`, fired: c5Seen.copyChanged > 0 },
 ]);
+{
+  // The mirrors are lib/watchdog.ts's: the three constants read the same in its source, and the tree's
+  // decide read every input as parseMarker and watchdogIssues do.
+  const lib = readFileSync("lib/watchdog.ts", "utf8");
+  const libLine = /^const MARKER_LINE = (\/.+\/);$/m.exec(lib)?.[1];
+  const libKinds = /^const MARKER_KINDS: readonly MarkerKind\[\] = (\[.*\]);$/m.exec(lib)?.[1];
+  const libTrusted = /^const TRUSTED_AUTHORS = new Set\((\[.*\])\);$/m.exec(lib)?.[1];
+  const sameText =
+    libLine === `/${alert.MARKER_LINE.source}/` && alert.MARKER_LINE.flags === "" &&
+    libKinds != null && JSON.stringify(JSON.parse(libKinds)) === JSON.stringify(alert.MARKER_KINDS) &&
+    libTrusted != null && JSON.stringify(JSON.parse(libTrusted)) === JSON.stringify([...alert.TRUSTED_AUTHORS]);
+  await runCase("6. the alert", here6, mutants6, case6, () => [
+    { what: "the script's MARKER_LINE, MARKER_KINDS and TRUSTED_AUTHORS read as lib/watchdog.ts's do, and its decide read every input as parseMarker and watchdogIssues", fired: sameText && c6Seen.mirrorsHoldHere },
+    { what: `the stub on 127.0.0.1 logged the watchdog event's POST (${c6Seen.stubPosts}), where the stranger's left it silent`, fired: c6Seen.stubPosts === 1 },
+    { what: `run as the entry point, the script printed (${c6Seen.entryPrinted} of 5 runs) where its import printed nothing (${alertImport.printed.length})`, fired: c6Seen.entryPrinted === 5 && alertImport.printed.length === 0 },
+    { what: `the trust mutant rewrote an association (${c6Seen.trusted}), the self-test mutant a self-test's (${c6Seen.selftestTrusted}), the any-line mutant moved a marker (${c6Seen.movedMarker}), the every-action mutant an action (${c6Seen.action}), the title mutant a comment (${c6Seen.title})`, fired: c6Seen.trusted > 0 && c6Seen.selftestTrusted > 0 && c6Seen.movedMarker > 0 && c6Seen.action > 0 && c6Seen.title > 0 },
+    { what: `the 201 mutant turned a 201 into a retry (${c6Seen.retried201})`, fired: c6Seen.retried201 > 0 },
+    { what: `each workflow mutant changed the text (types ${c6Seen.wfTypes}, run ${c6Seen.wfRun}, if ${c6Seen.wfIf}, job permissions ${c6Seen.wfJobPerms})`, fired: c6Seen.wfTypes === 1 && c6Seen.wfRun === 1 && c6Seen.wfIf === 1 && c6Seen.wfJobPerms === 1 },
+  ]);
+}
 
 // ── The verdict ─────────────────────────────────────────────────────────────
 let red = 0;
