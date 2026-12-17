@@ -26,9 +26,10 @@ export const MARKER_LINE = /^<!-- watchdog route=(\/[A-Za-z0-9/_-]+) kind=([a-z-
 export const MARKER_KINDS = ["failing", "timing-out", "stale", "selftest"];
 export const TRUSTED_AUTHORS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
-// GitHub's own limits on a login and a repository name.
-const OWNER_NAME = /^[A-Za-z0-9-]{1,39}$/;
-const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+// GitHub's own limits on a login and a repository name (exported for
+// scripts/watchdog-digest.mjs, HO 850).
+export const OWNER_NAME = /^[A-Za-z0-9-]{1,39}$/;
+export const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 // The marker's route group, alone.
 const ROUTE = /^\/[A-Za-z0-9/_-]+$/;
 
@@ -155,11 +156,13 @@ async function main() {
   console.log(`watchdog-alert: mentioned ${d.owner} on #${d.number} (${d.kind} ${d.route})`);
 }
 
-// Whether this file is the entry point, as scripts/watchdog-alive.mjs reads
-// it: Node's loader names the main module through realpath, or as given under
+// Whether a module is the entry point, as scripts/watchdog-alive.mjs reads it:
+// Node's loader names the main module through realpath, or as given under
 // --preserve-symlinks-main, so either URL counts. An argv[1] that isn't a file
-// (`node -e`, an importer's own argument) matches neither.
-function isEntryPoint() {
+// (`node -e`, an importer's own argument) matches neither. HO 850: exported,
+// and it reads the caller's import.meta.url (this file's by default), so
+// scripts/watchdog-digest.mjs asks it about itself.
+export function isEntryPoint(url = import.meta.url) {
   const given = process.argv[1];
   if (!given) return false;
   const urls = [pathToFileURL(given).href];
@@ -168,6 +171,6 @@ function isEntryPoint() {
   } catch {
     // not a file
   }
-  return urls.includes(import.meta.url);
+  return urls.includes(url);
 }
 if (isEntryPoint()) await main();

@@ -1,0 +1,49 @@
+# HO 850 — the watchdog's daily digest. Each morning the first hourly run of
+# /api/cron/watchdog past 15:00 UTC rewrites the body of one standing issue,
+# `watchdog: daily digest`, with WATCHDOG_GITHUB_TOKEN, a token on Corey's
+# account. That edit is his own activity, which reaches no one (HO 849), and
+# GitHub sends an `issues` `edited` event for it, which starts this workflow
+# because a personal token made the edit. On a digest that counts at least one
+# thing, and on the issue's open, scripts/watchdog-digest.mjs comments the
+# digest as github-actions[bot] with an @mention of the repo's owner.
+#
+# A quiet morning gets no comment. GitHub subscribes the account that opens an
+# issue to it, and the watchdog opens the standing issue with Corey's token, so
+# any comment the bot posts there reaches him, mention or not: a daily comment
+# would ping him on mornings with nothing to report. The script prints its
+# skip and writes nothing. A comment made with GITHUB_TOKEN starts no workflow
+# (GitHub's docs, "Triggering a workflow from a workflow"), so the comment
+# can't trigger this again. GitHub runs an `issues` workflow from the default
+# branch's copy. Node built-ins only: no install.
+name: watchdog-digest
+
+on:
+  issues:
+    types: [opened, edited]
+
+# Declaring ANY permissions block drops every other scope to none, so
+# `contents: read` is spelled out beside `issues: write`, as
+# watchdog-alert.yml does: the checkout needs it.
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  digest:
+    # CSU-J3/cbt is public, so a stranger can open an issue whose first line is
+    # the digest's marker. Their issue starts no runner, and neither does any
+    # issue whose body doesn't open on the marker: the job runs only for the
+    # associations lib/watchdog.ts trusts, on a body that starts with it.
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && startsWith(github.event.issue.body, '<!-- watchdog-digest ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # The event reaches the script through GITHUB_EVENT_PATH, never through a
+      # `${{ }}` in a `run:`, so no issue text reaches a shell.
+      - name: Mention the repo's owner on a digest with something to report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/watchdog-digest.mjs

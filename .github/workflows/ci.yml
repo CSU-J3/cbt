@@ -113,10 +113,14 @@ jobs:
       # dead-man workflow. Since HO 849 it also holds the alert: the
       # watchdog-alert.yml workflow and its script, scripts/watchdog-alert.mjs,
       # which mention the repo's owner on each new watchdog issue as
-      # github-actions[bot]. Its SQL runs on an in-memory SQLite, its GitHub
-      # clients on a stub fetch or a stub on 127.0.0.1 (no network, no store,
-      # no secret), so it rides the secretless PR path. Each case also runs
-      # against its mutants, which must fail.
+      # github-actions[bot]. Since HO 850 it holds the daily digest too: the
+      # rules and text of lib/watchdog-digest.ts, the standing issue whose body
+      # the watchdog rewrites each morning, and watchdog-digest.yml and
+      # scripts/watchdog-digest.mjs, which comment with the mention on a
+      # morning with something to report. Its SQL runs on an in-memory
+      # SQLite, its GitHub clients on a stub fetch or a stub on 127.0.0.1 (no
+      # network, no store, no secret), so it rides the secretless PR path.
+      # Each case also runs against its mutants, which must fail.
       - name: Cron watchdog
         run: npm run check:watchdog
 
