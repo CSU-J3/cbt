@@ -78,7 +78,8 @@ async function handle(request: Request) {
     if (meetings.stopReason === "deadline" && meetings.remaining > 0) {
       parts.push(`meetings walk stopped at the deadline with ${meetings.remaining} owed events not reached`);
     }
-    const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
+    // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them, and an empty list stores null.
+    const chronicErr = parts;
 
     return { payload: meetings, chronicErr };
   });

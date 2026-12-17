@@ -124,7 +124,8 @@ async function handle(request: Request) {
       if (senateErr) parts.push(senateErr);
       if (walk && walk.fetchErrors > 0) parts.push(`amendment-vote walk fetch errors: ${walk.fetchErrors}`);
       if (walkErr) parts.push(walkErr);
-      const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
+      // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them, and an empty list stores null.
+      const chronicErr = parts;
       return { payload: { ...r, senateMat, walk }, chronicErr };
     },
     { softTimeoutMs: 290_000 },

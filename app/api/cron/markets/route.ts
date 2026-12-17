@@ -166,7 +166,9 @@ async function handle(request: Request) {
       outcomes,
       ...(collisions.length > 0 ? { collisions } : {}),
     };
-    const chronicErr = failed.length > 0 ? `markets fetch failures: ${failSummary}` : undefined;
+    // HO 850: one warning naming every failed symbol. The wrapper (lib/cron-log.ts)
+    // writes the symbols' own `; ` as `, `, so the row holds it as one warning.
+    const chronicErr = failed.length > 0 ? [`markets fetch failures: ${failSummary}`] : undefined;
 
     return { payload, chronicErr };
   });

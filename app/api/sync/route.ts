@@ -161,19 +161,17 @@ async function handle(request: Request) {
           : null,
       },
       // Non-fatal surfacing into cron_runs.error_message (status stays success).
-      chronicErr:
-        [
-          reportCatchupError ? `report-catchup-failed: ${reportCatchupError}` : null,
-          tradesError ? `trades-failed: ${tradesError}` : null,
-          trades && trades.deleteRefused > 0
-            ? `trades-delete-refused: ${trades.deleteRefused}`
-            : null,
-          trades && trades.duplicateIds > 0
-            ? `trades-duplicate-ids: ${trades.duplicateIds}`
-            : null,
-        ]
-          .filter((s): s is string => s !== null)
-          .join("; ") || undefined,
+      // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them.
+      chronicErr: [
+        reportCatchupError ? `report-catchup-failed: ${reportCatchupError}` : null,
+        tradesError ? `trades-failed: ${tradesError}` : null,
+        trades && trades.deleteRefused > 0
+          ? `trades-delete-refused: ${trades.deleteRefused}`
+          : null,
+        trades && trades.duplicateIds > 0
+          ? `trades-duplicate-ids: ${trades.duplicateIds}`
+          : null,
+      ].filter((s): s is string => s !== null),
     };
   }, { softTimeoutMs: SOFT_TIMEOUT_MS });
 

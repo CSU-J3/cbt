@@ -77,7 +77,8 @@ async function handle(request: Request) {
       if (r.dispositionResidual > 0) parts.push(`disposition residual: ${r.dispositionResidual}`);
       if (h.deadlineHit) parts.push(`hydrate deadline hit (remaining ${h.remaining})`);
       if (h.unresolved > 0) parts.push(`hydrate unresolved: ${h.unresolved}`);
-      const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
+      // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them, and an empty list stores null.
+      const chronicErr = parts;
       return { payload: { ...r, hydrate: h }, chronicErr };
     },
     { softTimeoutMs: 55_000 },

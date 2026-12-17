@@ -116,8 +116,22 @@ export type CronHandlerResult<T> = {
   // chronicFailures list) into cron_runs.error_message on success rows.
   // The /api/cron/news and /api/cron/summarize routes used this pattern
   // pre-HO 139; the wrapper preserves it.
-  chronicErr?: string;
+  // HO 850: a string, stored as it comes, or an array of warnings, one each,
+  // which chronicText writes as one string (the watchdog's digest splits it
+  // back on `; `).
+  chronicErr?: string | readonly string[];
 };
+
+// HO 850. The row's warnings, as error_message stores them: each warning's own
+// `; ` written `, `, so `; ` separates warnings in the row and occurs inside
+// none, and the array joined on `; `. An empty array stores null, and a string
+// is stored as it comes.
+export const WARNING_SEPARATOR = "; ";
+export function chronicText(chronicErr: string | readonly string[] | undefined): string | undefined {
+  if (chronicErr === undefined || typeof chronicErr === "string") return chronicErr;
+  if (chronicErr.length === 0) return undefined;
+  return chronicErr.map((w) => w.split(WARNING_SEPARATOR).join(", ")).join(WARNING_SEPARATOR);
+}
 
 export type WrapCronResult<T> = {
   body: { ok: true; elapsedMs: number; payload: T } | {
@@ -168,7 +182,7 @@ export async function wrapCronRoute<T>(
     if (timeoutHandle) clearTimeout(timeoutHandle);
     const elapsedMs = Date.now() - routeStart;
     const responseBody = { ok: true as const, elapsedMs, payload: result.payload };
-    await finishCronRun(runId, "success", responseBody, result.chronicErr);
+    await finishCronRun(runId, "success", responseBody, chronicText(result.chronicErr));
     // HO 679 BODY SINK (success path). The row is redacted independently inside
     // finishCronRun; this covers the response that leaves the function.
     return { body: redactValue(responseBody), httpStatus: 200 };

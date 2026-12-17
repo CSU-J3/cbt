@@ -121,7 +121,8 @@ async function handle(request: Request) {
           summary: summaryText ? { chars: summaryText.length } : null,
         },
       },
-      ...(summaryNote ? { chronicErr: summaryNote } : {}),
+      // HO 850: the one note as one warning, whatever it holds.
+      ...(summaryNote ? { chronicErr: [summaryNote] } : {}),
     };
   });
 

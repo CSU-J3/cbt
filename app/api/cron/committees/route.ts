@@ -173,7 +173,8 @@ async function handle(request: Request) {
     if (bills.rateLimited) {
       parts.push("bill committee walk ended on a 429");
     }
-    const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
+    // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them, and an empty list stores null.
+    const chronicErr = parts;
 
     return { payload, chronicErr };
   }, { softTimeoutMs: SOFT_TIMEOUT_MS });

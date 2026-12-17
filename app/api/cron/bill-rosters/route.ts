@@ -112,7 +112,10 @@ async function handle(request: Request) {
 
       return {
         payload: { ...r, flushed: r.changedBills > 0 },
-        chronicErr: chronic.length ? chronic.join(" | ") : undefined,
+        // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them on
+        // `; `, writes the deferred bills' own `; ` as `, `, and stores an empty
+        // list as null.
+        chronicErr: chronic,
       };
     },
     // 290s, 5s under the 300s ceiling, so the wrapper finalizes the cron_runs

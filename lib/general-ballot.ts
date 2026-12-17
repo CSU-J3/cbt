@@ -1094,8 +1094,10 @@ export async function generalBallotTick(
   // An UNREAD is the wall, or the page changing shape under us. Either is worth
   // a human's eye, and neither fails the tick: the race is stamped and requeued.
   const chronic: string[] = [];
-  if (r.unread.length) chronic.push(`general-ballot UNREAD ${r.unread.map((u) => `${u.race} (${u.cause})`).join(", ")}`);
-  if (r.statuses.ambiguous) chronic.push(`general-ballot ambiguous ${r.ambiguous.join(", ")}`);
+  // HO 850: each warning's name ends at its colon, and `; ` separates them, as
+  // the watchdog's digest reads a row's warnings.
+  if (r.unread.length) chronic.push(`general-ballot UNREAD: ${r.unread.map((u) => `${u.race} (${u.cause})`).join(", ")}`);
+  if (r.statuses.ambiguous) chronic.push(`general-ballot ambiguous: ${r.ambiguous.join(", ")}`);
   if (r.verdicts.READ > 0) expire("general-ballot");
-  return { payload: r, chronicErr: chronic.length ? chronic.join(" | ") : undefined };
+  return { payload: r, chronicErr: chronic.length ? chronic.join("; ") : undefined };
 }

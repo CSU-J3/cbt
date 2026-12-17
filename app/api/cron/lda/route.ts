@@ -93,7 +93,8 @@ async function handle(request: Request) {
         if (r.gaps.unresolved > 0) parts.push(`lda gaps unresolved: ${r.gaps.unresolved}`);
         if (r.gaps.error) parts.push(`lda gaps error: ${r.gaps.error}`);
       }
-      const chronicErr = parts.length > 0 ? parts.join("; ") : undefined;
+      // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them, and an empty list stores null.
+      const chronicErr = parts;
       return { payload: { ...r }, chronicErr };
     },
     { softTimeoutMs: 290_000 },
