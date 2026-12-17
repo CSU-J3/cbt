@@ -28,6 +28,7 @@
 // `?source=fmp` and the bare run logged one route string, which ended at HO 806;
 // from then the reason given was the POLY-SHUTDOWN chronicErr every bare run
 // carried (a symbol that never ticked), which ended at HO 808.
+import type { Client } from "@libsql/client";
 import { getDb } from "@/lib/db";
 
 const MIN = 60_000;
@@ -57,7 +58,15 @@ export type CronRoute = {
   // carries 1, since one failure costs it a day; the rest take the default, 2,
   // since their next tick usually recovers.
   failuresToAlert?: number;
+  // HO 850 (HO 848's flag 1): the watchdog's entry alone. A run that yields to
+  // another watchdog row settles `success` within milliseconds, newer than the
+  // row it yielded to, so both reads below skip a row whose payload holds
+  // `$.payload.yielded`: a yielded `success` no longer hides the run it
+  // yielded to, and a chain of yields goes stale.
+  skipYields?: true;
 };
+
+type Store = Pick<Client, "execute">;
 
 // The 19 watched route keys, one per vercel.json entry since HO 806 (19 until
 // HO 834, 18 until HO 846); there were 20 entries over 19 route strings until the markets
@@ -105,7 +114,8 @@ export const CRON_ROUTES: readonly CronRoute[] = [
   // HO 846: the watchdog itself, hourly at :25, a minute no other cron uses.
   // 2x cadence + 1h grace. It never reads its own entry: the dead-man workflow
   // (.github/workflows/watchdog-alive.yml) reads it through /api/health.
-  { path: "/api/cron/watchdog", schedule: "25 * * * *", maxStaleMs: 3 * HOUR }, // hourly at :25
+  // HO 850: its yielded rows sit outside its health (skipYields).
+  { path: "/api/cron/watchdog", schedule: "25 * * * *", maxStaleMs: 3 * HOUR, skipYields: true }, // hourly at :25
 ];
 
 export type CronRouteHealth = {
@@ -136,17 +146,23 @@ function ageHours(ms: number | null): string {
   return ms == null ? "never" : `${(ms / HOUR).toFixed(1)}h`;
 }
 
-async function evalCronRunsRoute(route: CronRoute, now: number): Promise<CronRouteHealth> {
-  const db = getDb();
+// HO 850: a row whose payload holds $.payload.yielded, for a skipYields entry.
+// json_extract reads a row's payload only where json_valid passes, so a
+// payload that isn't JSON (none is; finishCronRun writes JSON.stringify) can't
+// fail the read; a NULL payload (a running row) reads as not yielded.
+const NOT_YIELDED = `AND (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.payload.yielded') END) IS NULL`;
+
+async function evalCronRunsRoute(route: CronRoute, now: number, db: Store): Promise<CronRouteHealth> {
+  const skip = route.skipYields ? ` ${NOT_YIELDED}` : "";
   const [lastRunRes, aliveRes] = await Promise.all([
     db.execute({
       sql: `SELECT started_at, status FROM cron_runs
-            WHERE route = ? ORDER BY started_at DESC LIMIT 1`,
+            WHERE route = ?${skip} ORDER BY started_at DESC LIMIT 1`,
       args: [route.path],
     }),
     db.execute({
       sql: `SELECT started_at FROM cron_runs
-            WHERE route = ? AND status IN ('success','timeout')
+            WHERE route = ? AND status IN ('success','timeout')${skip}
             ORDER BY started_at DESC LIMIT 1`,
       args: [route.path],
     }),
@@ -184,8 +200,7 @@ async function evalCronRunsRoute(route: CronRoute, now: number): Promise<CronRou
   };
 }
 
-async function evalMarketTicksRoute(route: CronRoute, now: number): Promise<CronRouteHealth> {
-  const db = getDb();
+async function evalMarketTicksRoute(route: CronRoute, now: number, db: Store): Promise<CronRouteHealth> {
   // market_ticks is a small table (54 rows a day over the 7 days to Nov 7, 2026,
   // 8,267 in all, read for HO 807 after HO 806 deleted FMP's ticks) so an unfiltered
   // MAX(ticked_at) is cheap even without a ticked_at-only index. Plus the
@@ -236,12 +251,14 @@ async function evalMarketTicksRoute(route: CronRoute, now: number): Promise<Cron
 
 // Read the fleet's health from cron_runs (+ market_ticks for markets). All reads
 // ride existing indexes (idx_cron_runs_route_started; market_ticks is tiny), so
-// this is cheap enough to serve on every /api/health poll.
-export async function computeCronHealth(): Promise<CronHealth> {
+// this is cheap enough to serve on every /api/health poll. HO 850: the store is
+// an argument, getDb() by default, so scripts/check-watchdog.ts can hand it an
+// in-memory one.
+export async function computeCronHealth(db: Store = getDb()): Promise<CronHealth> {
   const now = Date.now();
   const routes = await Promise.all(
     CRON_ROUTES.map((r) =>
-      (r.signal === "market_ticks" ? evalMarketTicksRoute : evalCronRunsRoute)(r, now),
+      (r.signal === "market_ticks" ? evalMarketTicksRoute : evalCronRunsRoute)(r, now, db),
     ),
   );
   const unhealthy = routes.filter((r) => !r.healthy).map((r) => r.path);

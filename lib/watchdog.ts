@@ -30,7 +30,11 @@
 //   4. an open issue whose condition isn't active, or whose route left
 //      CRON_ROUTES, gets a comment naming what cleared it and a completed close.
 // Self-test issues sit outside 1 to 4. A run makes at most 10 issue writes (an
-// open is one, a close two), opens before closes, and defers the rest.
+// open is one, a close two), opens before closes, and defers the rest. HO 850:
+// an open self-test issue by a trusted author, created more than 10 minutes
+// before the run (ten times the self-test's maxDuration of 60 s), is one a
+// failed self-test left open; the run comments on it and closes it as not
+// planned, after its other closes and under the same cap.
 //
 // HO 848. GitHub's open listing showed an issue 13 s after its open on Dec 11,
 // so a run that starts inside that lag can miss the issue the run before it
@@ -39,8 +43,10 @@
 // (earlierWatchdogRun); a run that finds one yields to it and makes no GitHub
 // request. The self-test (runSelftest) lists every 3 s, for up to 40 s after
 // its open or 45 s after its start, and closes its own issue as not planned
-// when the listing never shows it (the one close that isn't completed; decide
-// never reads a self-test issue, so it mutes nothing).
+// when the listing never shows it (a close that isn't completed; decide never
+// reads a self-test issue for a mute, so it mutes nothing). A self-test that
+// fails at another step leaves its issue open, and the first normal run more
+// than 10 minutes after its open closes it (HO 850).
 import type { Client } from "@libsql/client";
 import type { CronRoute, CronRouteHealth } from "./cron-health";
 import { redactSecrets } from "./redact";
@@ -63,6 +69,9 @@ export const WRITE_CAP = 10;
 export const CLOSED_LISTED = 100;
 export const TABLE_ROWS = 5;
 export const ERROR_CELL_MAX = 200;
+// HO 850: a self-test issue still open this long after its open is stranded:
+// ten times the route's maxDuration of 60 s.
+export const STRANDED_AFTER_MS = 10 * 60_000;
 
 // ── The rows ────────────────────────────────────────────────────────────────
 
@@ -274,6 +283,7 @@ export type IssueListing = {
   body?: string | null;
   pull_request?: unknown;
   author_association?: string;
+  created_at?: string | null; // HO 850: the stranded self-test's age
 };
 
 // CSU-J3/cbt is public, so anyone can open an issue whose first line is a
@@ -287,6 +297,7 @@ export type WatchdogIssue = {
   state: "open" | "closed";
   stateReason: string | null;
   closedAt: string | null;
+  createdAt: string | null;
   route: string;
   kind: MarkerKind;
 };
@@ -307,6 +318,7 @@ export function watchdogIssues(listing: readonly IssueListing[]): WatchdogIssue[
       state: i.state === "open" ? "open" : "closed",
       stateReason: i.state_reason ?? null,
       closedAt: i.closed_at ?? null,
+      createdAt: i.created_at ?? null,
       route: m.route,
       kind: m.kind,
     });
@@ -315,18 +327,32 @@ export function watchdogIssues(listing: readonly IssueListing[]): WatchdogIssue[
 }
 
 export type OpenAction = { op: "open"; route: string; kind: WatchdogKind; condition: Condition };
-export type CloseAction = { op: "close"; route: string; kind: MarkerKind; issue: number; why: "cleared" | "unlisted" };
+// HO 850: a stranded close is a self-test issue's, as not planned, and carries
+// its open's time.
+export type CloseAction = { op: "close"; route: string; kind: MarkerKind; issue: number; why: "cleared" | "unlisted" | "stranded"; createdAt?: string };
 export type Action = OpenAction | CloseAction;
 export type Muted = { route: string; kind: WatchdogKind; issue: number };
 
 const key = (route: string, kind: string) => `${route} ${kind}`;
 
-// Paths 1 to 4 for every route and kind. `listed` is CRON_ROUTES' paths.
+// HO 850: the open self-test issues created more than STRANDED_AFTER_MS before
+// `at`, oldest number first. One with no created_at is left alone.
+export function strandedSelftests(issues: readonly WatchdogIssue[], at: string): CloseAction[] {
+  const cut = Date.parse(at) - STRANDED_AFTER_MS;
+  return issues
+    .filter((i) => i.state === "open" && i.kind === "selftest" && i.createdAt != null && Date.parse(i.createdAt) < cut)
+    .sort((a, b) => a.number - b.number)
+    .map((i) => ({ op: "close", route: i.route, kind: i.kind, issue: i.number, why: "stranded", createdAt: i.createdAt! }));
+}
+
+// Paths 1 to 4 for every route and kind. `listed` is CRON_ROUTES' paths. With
+// the run's `at`, also the stranded self-test issues (HO 850).
 export function decide(
   active: readonly Condition[],
   issues: readonly WatchdogIssue[],
   listed: ReadonlySet<string>,
-): { opens: OpenAction[]; closes: CloseAction[]; muted: Muted[] } {
+  at?: string,
+): { opens: OpenAction[]; closes: CloseAction[]; muted: Muted[]; stranded: CloseAction[] } {
   const open = issues.filter((i) => i.state === "open" && i.kind !== "selftest");
   const closed = issues.filter((i) => i.state === "closed" && i.kind !== "selftest");
   const activeKeys = new Set(active.map((c) => key(c.route, c.kind)));
@@ -353,7 +379,7 @@ export function decide(
     .filter((i) => !listed.has(i.route) || !activeKeys.has(key(i.route, i.kind))) // 4
     .sort((a, b) => a.number - b.number)
     .map((i) => ({ op: "close", route: i.route, kind: i.kind, issue: i.number, why: listed.has(i.route) ? "cleared" : "unlisted" }));
-  return { opens, closes, muted };
+  return { opens, closes, muted, stranded: at == null ? [] : strandedSelftests(issues, at) };
 }
 
 export const writesOf = (a: Action): number => (a.op === "open" ? 1 : 2);
@@ -379,14 +405,17 @@ export function applyCap(
 
 export type Plan = { run: Action[]; deferred: Action[]; muted: Muted[] };
 
+// The stranded self-test closes come after the run's other closes, under the
+// same cap (HO 850).
 export function planReconcile(
   active: readonly Condition[],
   issues: readonly WatchdogIssue[],
   listed: ReadonlySet<string>,
   cap = WRITE_CAP,
+  at?: string,
 ): Plan {
-  const d = decide(active, issues, listed);
-  return { ...applyCap(d.opens, d.closes, cap), muted: d.muted };
+  const d = decide(active, issues, listed, at);
+  return { ...applyCap(d.opens, [...d.closes, ...d.stranded], cap), muted: d.muted };
 }
 
 // ── What reaches GitHub ─────────────────────────────────────────────────────
@@ -494,6 +523,10 @@ export function clearingRow(rows: readonly RunRow[], kind: "failing" | "timing-o
 export function closeComment(a: CloseAction, ctx: CloseContext): string {
   const p = `\`${a.route}\``;
   const tail = ` The watchdog closed this at ${formatMT(ctx.at)}.`;
+  if (a.why === "stranded") {
+    const opened = a.createdAt ? ` at ${formatMT(a.createdAt)}` : "";
+    return `The self-test that opened this${opened} didn't close it, so the watchdog closes it as *not planned* at ${formatMT(ctx.at)}.`;
+  }
   if (a.why === "unlisted") return `${p} left \`CRON_ROUTES\`, so the watchdog no longer reads it.${tail}`;
   if (a.kind === "stale") {
     if (ctx.now) return `${p} is ${ctx.now.kind === "timing-out" ? "timing out" : ctx.now.kind} now, which replaces stale.${tail}`;
@@ -539,7 +572,8 @@ export type WatchdogPayload = {
 };
 
 // The plan's writes, in its order: the label before the first open, then each
-// open, then each close as a comment and a completed close.
+// open, then each close as a comment and a completed close (a stranded
+// self-test's as not planned, HO 850).
 export async function executePlan(
   plan: Plan,
   writer: IssueWriter,
@@ -571,7 +605,7 @@ export async function executePlan(
         a.issue,
         closeComment(a, { rows: ctx.rowsByPath.get(a.route), entry: ctx.entries.get(a.route), now, threshold, at: ctx.at }),
       );
-      await writer.close(a.issue, "completed");
+      await writer.close(a.issue, a.why === "stranded" ? "not_planned" : "completed");
       actions.push(brief(a));
     }
   }
@@ -593,7 +627,7 @@ export async function watchdogTick(args: {
   const ownPath = args.ownPath ?? WATCHDOG_PATH;
   const watched = watchedRoutes(args.routes, ownPath);
   const active = evaluateFleet(args.routes, args.rowsByPath, args.entries, ownPath);
-  const plan = planReconcile(active, watchdogIssues(args.listing), new Set(args.routes.map((r) => r.path)), args.cap);
+  const plan = planReconcile(active, watchdogIssues(args.listing), new Set(args.routes.map((r) => r.path)), args.cap, args.at);
   const done = args.writer
     ? await executePlan(plan, args.writer, { ...args, active })
     : { actions: plan.run.map((a) => brief(a)), labelLanded: null };
@@ -709,7 +743,8 @@ export async function watchdogRun(
 // show the issue. A poll that ends without the issue comments on it, closes it
 // as not planned and answers a failure at `list`, naming how many lists threw
 // and the most recent one's error; a failure at any other step names that step
-// and leaves its issue (if any) open.
+// and leaves its issue (if any) open, and the first normal run more than 10
+// minutes after its open closes it as not planned (HO 850).
 export const SELFTEST_POLL_MS = 3_000;
 export const SELFTEST_AFTER_OPEN_MS = 40_000;
 export const SELFTEST_AFTER_START_MS = 45_000;

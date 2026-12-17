@@ -18,7 +18,9 @@
 //                 listedAfterMs; no cron_runs row. A listing that never shows
 //                 it gets a comment and a not-planned close and answers 500 at
 //                 `list`; a failure at another step answers 500 naming it, and
-//                 the issue it opened (if any) stays open for Corey.
+//                 the issue it opened (if any) stays open until the first
+//                 normal run more than 10 minutes after its open comments on
+//                 it and closes it as not planned (HO 850).
 // A missing WATCHDOG_GITHUB_TOKEN throws inside the run, so its row reads
 // `error` and /api/health marks the watchdog unhealthy.
 import { NextResponse } from "next/server";
