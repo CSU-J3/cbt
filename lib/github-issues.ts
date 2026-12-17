@@ -1,8 +1,8 @@
 // HO 846 — the cron watchdog's GitHub client, for CSU-J3/cbt's issues only.
 //
 // It lists the open issues across pages and the closed ones by `sort=updated`,
-// opens, comments, closes with a state_reason, and ensures the `watchdog`
-// label (read, then create). Each request carries the token as a Bearer under
+// opens, comments, closes with a state_reason, edits an issue's body (HO 850,
+// the daily digest), and ensures the `watchdog` label (read, then create). Each request carries the token as a Bearer under
 // an 8 s timeout; a 5xx, a timeout or a network failure gets one retry after
 // 2 s, and anything else that isn't 2xx throws at once. Once a 2xx is in hand
 // the write has landed, so a body that then fails to read or parse throws
@@ -49,6 +49,7 @@ export type GitHubIssue = IssueListing & { title: string; updated_at: string };
 export type GitHubClient = IssueWriter & {
   listOpenIssues(): Promise<GitHubIssue[]>;
   listClosedIssues(): Promise<GitHubIssue[]>;
+  editBody(issue: number, body: string): Promise<void>;
 };
 
 function errorName(e: unknown): string {
@@ -168,6 +169,12 @@ export function createGitHubClient(
     },
     async close(issue, reason) {
       await request("PATCH", `${repo}/issues/${issue}`, { state: "closed", state_reason: reason });
+    },
+    // HO 850: a PATCH of the body alone, under the same timeout and retry. The
+    // edit is the token's own activity, so it notifies no one; its `issues`
+    // `edited` event runs .github/workflows/watchdog-digest.yml.
+    async editBody(issue, body) {
+      await request("PATCH", `${repo}/issues/${issue}`, { body });
     },
   };
 }

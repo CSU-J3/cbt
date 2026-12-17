@@ -8,9 +8,14 @@
 //   (none)        the run, through wrapCronRoute, so it writes a cron_runs row.
 //                 It first yields to another watchdog row started inside 2
 //                 minutes with a lower id (HO 848), and a run that yields
-//                 makes no GitHub request and answers `yielded` with that row;
+//                 makes no GitHub request and answers `yielded` with that row.
+//                 A run that doesn't yield ends on the daily digest
+//                 (lib/watchdog-digest.ts, HO 850): the first past 15:00 UTC
+//                 rewrites the standing issue's body, and a digest that throws
+//                 fails the run after the reconcile's writes and its log line;
 //   ?dry=1        the same evaluation and plan, GitHub read and never written,
-//                 no cron_runs row;
+//                 and the digest composed up to its own `to`, due or not, with
+//                 its body; no cron_runs row;
 //   ?selftest=1   lib/watchdog.ts's runSelftest (HO 848): opens `watchdog:
 //                 self-test`, lists every 3 s until the listing shows it by its
 //                 marker (40 s after the open at most, 45 s after the start),
@@ -31,13 +36,14 @@ import { createGitHubClient, type GitHubClient } from "@/lib/github-issues";
 import { redactSecrets, redactValue } from "@/lib/redact";
 import {
   WATCHDOG_PATH,
-  readAndTick,
   runSelftest,
+  watchdogDry,
   watchdogRun,
   type FleetSources,
   type WatchdogPayload,
   type YieldPayload,
 } from "@/lib/watchdog";
+import { digestTick } from "@/lib/watchdog-digest";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -54,7 +60,18 @@ function authorize(request: Request): NextResponse | null {
   return null;
 }
 
-const sources = (gh: GitHubClient): FleetSources => ({ db: getDb(), routes: CRON_ROUTES, health: computeCronHealth, gh });
+// HO 850: the digest is the route's to supply, so lib/watchdog.ts imports
+// nothing from lib/watchdog-digest.ts.
+const sources = (gh: GitHubClient): FleetSources => {
+  const db = getDb();
+  return {
+    db,
+    routes: CRON_ROUTES,
+    health: () => computeCronHealth(db),
+    gh,
+    digest: (ctx) => digestTick({ ...ctx, db, routes: CRON_ROUTES, writer: ctx.write ? gh : null }),
+  };
+};
 
 const messageOf = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
 
@@ -78,7 +95,7 @@ export async function GET(request: Request) {
 
   if (query.get("dry") === "1") {
     try {
-      const { payload } = await readAndTick(sources(createGitHubClient()), false);
+      const payload = await watchdogDry(sources(createGitHubClient()));
       return NextResponse.json(redactValue(payload));
     } catch (e) {
       return NextResponse.json({ dry: true, error: messageOf(e) }, { status: 500 });
@@ -86,16 +103,22 @@ export async function GET(request: Request) {
   }
 
   const result = await wrapCronRoute<WatchdogPayload | YieldPayload>(WATCHDOG_PATH, async ({ runId }) => {
-    const { payload, chronicErr } = await watchdogRun(sources(createGitHubClient()), runId);
+    const { payload, chronicErr } = await watchdogRun(sources(createGitHubClient()), runId, {
+      onReconciled: (p) => {
+        const count = (op: "open" | "close") => p.actions.filter((a) => a.op === op).length;
+        console.log(
+          `[watchdog] watched ${p.watched}, active ${p.active.length}, ` +
+            `opened ${count("open")}, closed ${count("close")}, deferred ${p.deferred.length}`,
+        );
+      },
+    });
     if ("yielded" in payload) {
       console.log(`[watchdog] yielded to row ${payload.yielded.id}`);
       return { payload };
     }
-    const count = (op: "open" | "close") => payload.actions.filter((a) => a.op === op).length;
-    console.log(
-      `[watchdog] watched ${payload.watched}, active ${payload.active.length}, ` +
-        `opened ${count("open")}, closed ${count("close")}, deferred ${payload.deferred.length}`,
-    );
+    const d = payload.digest;
+    if (d?.op === "muted") console.log(`[watchdog] digest due and muted by #${d.issue}`);
+    else if (d && d.op !== "dry") console.log(`[watchdog] digest ${d.op} #${d.issue}, ${d.items} items through ${d.to}`);
     return { payload, chronicErr };
   });
   return NextResponse.json(result.body, { status: result.httpStatus });

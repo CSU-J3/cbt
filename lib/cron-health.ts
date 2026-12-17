@@ -64,6 +64,10 @@ export type CronRoute = {
   // `$.payload.yielded`: a yielded `success` no longer hides the run it
   // yielded to, and a chain of yields goes stale.
   skipYields?: true;
+  // HO 850: the soft timeout the route hands wrapCronRoute, when it isn't
+  // lib/cron-log.ts's 55,000 ms default; the digest's slow test reads half of
+  // it. scripts/check-watchdog.ts holds each equal to its route file's.
+  softTimeoutMs?: number;
 };
 
 type Store = Pick<Client, "execute">;
@@ -86,29 +90,29 @@ export const CRON_ROUTES: readonly CronRoute[] = [
   // Every 2h (HO 749). 2x cadence + 1h grace. A tick that meets the wall ends
   // on its first UNREAD and still finalizes a `success` row, so staleness here
   // means the route did not fire; the wall itself shows up as chronicErr.
-  { path: "/api/cron/general-ballot", schedule: "20 */2 * * *", maxStaleMs: 5 * HOUR }, // every 2h
+  { path: "/api/cron/general-ballot", schedule: "20 */2 * * *", maxStaleMs: 5 * HOUR, softTimeoutMs: 290_000 }, // every 2h
   // Every 3h (HO 676). 2x cadence + 1h grace: a tick that hits its 240s deadline
   // still finalizes a cron_runs row, so a missing row means it did not fire.
-  { path: "/api/cron/bill-rosters", schedule: "40 */3 * * *", maxStaleMs: 7 * HOUR }, // every 3h
+  { path: "/api/cron/bill-rosters", schedule: "40 */3 * * *", maxStaleMs: 7 * HOUR, softTimeoutMs: 290_000 }, // every 3h
   { path: "/api/cron/markets", schedule: "0 */4 * * *", maxStaleMs: 9 * HOUR, signal: "market_ticks" }, // bare every 4h
-  { path: "/api/sync", schedule: "0 */6 * * *", maxStaleMs: 13 * HOUR }, // every 6h
+  { path: "/api/sync", schedule: "0 */6 * * *", maxStaleMs: 13 * HOUR, softTimeoutMs: 290_000 }, // every 6h
   // HO 756: every 6h at :05, off the shared :00 minute. 2x cadence + 1h grace.
-  { path: "/api/cron/committees", schedule: "5 */6 * * *", maxStaleMs: 13 * HOUR }, // every 6h at :05
+  { path: "/api/cron/committees", schedule: "5 */6 * * *", maxStaleMs: 13 * HOUR, softTimeoutMs: 290_000 }, // every 6h at :05
   // HO 754: the meetings step's own route, split from committees. 2x cadence + 1h grace.
   { path: "/api/cron/committee-meetings", schedule: "50 */12 * * *", maxStaleMs: 25 * HOUR }, // every 12h
   { path: "/api/sync-votes", schedule: "0 10 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   { path: "/api/cron/primaries", schedule: "0 0,12 * * *", maxStaleMs: 26 * HOUR }, // twice daily (HO 560 C3)
   { path: "/api/cron/rating-history", schedule: "0 15 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   { path: "/api/cron/race-challengers", schedule: "30 12 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily (HO 660)
-  { path: "/api/cron/lda", schedule: "0 8 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
+  { path: "/api/cron/lda", schedule: "0 8 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1, softTimeoutMs: 290_000 }, // daily
   // HO 737 — the gap HO 676 filed. This route writes the four /lobbying
   // dashboard_state blobs, so an unwatched silent stop is invisible: no
   // invocation means no function error for Vercel to alert on either. Watched
   // on cron_runs like every other daily (50 rows since 2026-07-31, 30/30
   // success in the 30 days before it landed), 26h = one cadence + 2h grace
   // (one missed fire, the daily rule above).
-  { path: "/api/cron/lda-rollup", schedule: "0 22 * * *", maxStaleMs: 26 * HOUR, signal: "cron_runs", failuresToAlert: 1 }, // daily (HO 580)
-  { path: "/api/cron/amendments", schedule: "0 7 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
+  { path: "/api/cron/lda-rollup", schedule: "0 22 * * *", maxStaleMs: 26 * HOUR, signal: "cron_runs", failuresToAlert: 1, softTimeoutMs: 290_000 }, // daily (HO 580)
+  { path: "/api/cron/amendments", schedule: "0 7 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1, softTimeoutMs: 290_000 }, // daily
   { path: "/api/cron/nominations", schedule: "0 9 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   { path: "/api/cron/weekly-report", schedule: "30 9 * * 1", maxStaleMs: 9 * DAY, windowOnly: true, failuresToAlert: 1 }, // weekly
   // HO 846: the watchdog itself, hourly at :25, a minute no other cron uses.

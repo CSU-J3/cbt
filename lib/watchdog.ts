@@ -47,6 +47,10 @@
 // reads a self-test issue for a mute, so it mutes nothing). A self-test that
 // fails at another step leaves its issue open, and the first normal run more
 // than 10 minutes after its open closes it (HO 850).
+//
+// HO 850. Each normal run ends on the daily digest (lib/watchdog-digest.ts),
+// after its reconcile: FleetSources.digest, which the route supplies, so this
+// file imports nothing from the digest's.
 import type { Client } from "@libsql/client";
 import type { CronRoute, CronRouteHealth } from "./cron-health";
 import { redactSecrets } from "./redact";
@@ -230,9 +234,10 @@ export function evaluateFleet(
 
 // How often a five-field cron schedule fires per day: minute × hour values,
 // scaled by the weekdays it names. CRON_ROUTES' schedules leave day-of-month
-// and month at `*`.
-function fieldCount(field: string, lo: number, hi: number): number {
-  let n = 0;
+// and month at `*`. HO 850: the parser gives a field's values as well as their
+// count, so the digest's slots (cronValues) read the same parse.
+function fieldValues(field: string, lo: number, hi: number): number[] {
+  const out: number[] = [];
   for (const part of field.split(",")) {
     const [range, stepText] = part.split("/");
     const step = stepText ? Number(stepText) : 1;
@@ -243,15 +248,24 @@ function fieldCount(field: string, lo: number, hi: number): number {
       a = Number(x);
       b = y === undefined ? (stepText ? hi : a) : Number(y);
     }
-    for (let v = a; v <= b; v += step) n++;
+    for (let v = a; v <= b; v += step) out.push(v);
   }
-  return n;
+  return out;
 }
+const fieldCount = (field: string, lo: number, hi: number): number => fieldValues(field, lo, hi).length;
 
 export function cronFiresPerDay(schedule: string): number {
   const [minute = "*", hour = "*", , , dow = "*"] = schedule.trim().split(/\s+/);
   const perDay = fieldCount(minute, 0, 59) * fieldCount(hour, 0, 23);
   return dow === "*" ? perDay : (perDay * fieldCount(dow, 0, 6)) / 7;
+}
+
+// The minutes, hours and weekdays (null for `*`) a schedule names, each once
+// and in order (HO 850).
+export function cronValues(schedule: string): { minutes: number[]; hours: number[]; weekdays: number[] | null } {
+  const [minute = "*", hour = "*", , , dow = "*"] = schedule.trim().split(/\s+/);
+  const set = (v: number[]) => [...new Set(v)].sort((a, b) => a - b);
+  return { minutes: set(fieldValues(minute, 0, 59)), hours: set(fieldValues(hour, 0, 23)), weekdays: dow === "*" ? null : set(fieldValues(dow, 0, 6)) };
 }
 
 // ── The issues ──────────────────────────────────────────────────────────────
@@ -291,6 +305,7 @@ export type IssueListing = {
 // writes with), a member or a collaborator counts as the watchdog's: a
 // stranger's copy can't hold path 1, mute an incident or spend the cap.
 const TRUSTED_AUTHORS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+export const isTrustedAuthor = (association: string | null | undefined): boolean => TRUSTED_AUTHORS.has(association ?? "");
 
 export type WatchdogIssue = {
   number: number;
@@ -438,13 +453,24 @@ export function formatMT(iso: string): string {
 }
 
 // Redacted, whitespace collapsed, backticks made `'`, cut to 200 characters
-// with `…`, pipes escaped for the table, inside one code span.
-export function errorCell(message: string | null | undefined): string {
-  if (message == null || message.trim() === "") return "-";
+// with `…`.
+function cellText(message: string): string {
   let s = redactSecrets(message).replace(/\s+/g, " ").trim().replace(/`/g, "'");
   const chars = [...s];
   if (chars.length > ERROR_CELL_MAX) s = `${chars.slice(0, ERROR_CELL_MAX - 1).join("")}…`;
-  return `\`${s.replace(/\|/g, "\\|")}\``;
+  return s;
+}
+
+// The cell's text with pipes escaped for the table, inside one code span.
+export function errorCell(message: string | null | undefined): string {
+  if (message == null || message.trim() === "") return "-";
+  return `\`${cellText(message).replace(/\|/g, "\\|")}\``;
+}
+
+// HO 850: the same steps without the pipe escape, which a table cell alone
+// needs, for the digest's lines.
+export function spanCell(message: string): string {
+  return `\`${cellText(message)}\``;
 }
 
 export function issueTitle(route: string, kind: MarkerKind): string {
@@ -562,6 +588,13 @@ export type IssueWriter = {
 export type Done = { op: "open" | "close"; route: string; kind: MarkerKind; issue: number | null };
 const brief = (a: Action, issue: number | null = a.op === "close" ? a.issue : null): Done => ({ op: a.op, route: a.route, kind: a.kind, issue });
 
+// HO 850: the digest's counts, and what a run did with it.
+export type DigestCounts = { runs: number; items: number; open: number; failed: number; missed: number; slow: number; fresh: number; known: number };
+export type DigestOutcome =
+  | ({ op: "opened" | "edited"; issue: number; from: string; to: string } & DigestCounts)
+  | { op: "muted"; issue: number }
+  | ({ op: "dry"; due: boolean; issue: number | null; mutedBy: number | null; from: string; to: string; body: string } & DigestCounts);
+
 export type WatchdogPayload = {
   watched: number;
   active: { route: string; kind: WatchdogKind; since: string | null; rows: number }[];
@@ -569,6 +602,7 @@ export type WatchdogPayload = {
   muted: Muted[];
   deferred: Done[];
   dry?: true;
+  digest?: DigestOutcome;
 };
 
 // The plan's writes, in its order: the label before the first open, then each
@@ -623,7 +657,7 @@ export async function watchdogTick(args: {
   at: string;
   ownPath?: string;
   cap?: number;
-}): Promise<{ payload: WatchdogPayload; chronicErr?: string; plan: Plan }> {
+}): Promise<{ payload: WatchdogPayload; chronicErr?: string; plan: Plan; active: Condition[] }> {
   const ownPath = args.ownPath ?? WATCHDOG_PATH;
   const watched = watchedRoutes(args.routes, ownPath);
   const active = evaluateFleet(args.routes, args.rowsByPath, args.entries, ownPath);
@@ -638,6 +672,7 @@ export async function watchdogTick(args: {
   if (done.labelLanded === false) parts.push("label unavailable");
   return {
     plan,
+    active,
     chronicErr: parts.length > 0 ? parts.join("; ") : undefined,
     payload: {
       watched: watched.length,
@@ -690,17 +725,33 @@ export type IssueReader = {
   listClosedIssues(): Promise<IssueListing[]>;
 };
 
+// HO 850: what the digest is handed after the reconcile: the run's listing,
+// its active conditions, its mutes, the issues it opened (with their numbers),
+// the run's start, whether it writes (false for ?dry=1), and where it names a
+// non-fatal miss (a label that didn't land), which joins the run's chronicErr.
+export type DigestContext = {
+  listing: readonly IssueListing[];
+  active: readonly Condition[];
+  muted: readonly Muted[];
+  opened: readonly Done[];
+  startedAt: string;
+  write: boolean;
+  warn?(warning: string): void;
+};
+
 // What a run reads: the store client, CRON_ROUTES, /api/health's entries
-// (computeCronHealth) and a GitHub client that lists and writes.
+// (computeCronHealth) and a GitHub client that lists and writes; and (HO 850)
+// the digest, which the route supplies (lib/watchdog-digest.ts's digestTick).
 export type FleetSources = {
   db: Store;
   routes: readonly CronRoute[];
   health(): Promise<{ routes: readonly HealthEntry[] }>;
   gh: IssueReader & IssueWriter;
+  digest?(ctx: DigestContext): Promise<DigestOutcome | null>;
 };
 
 // One read of every source and one tick: writing for the normal run, and
-// without a writer for ?dry=1.
+// without a writer for ?dry=1. The listing comes back for the digest.
 export async function readAndTick(src: FleetSources, write: boolean) {
   const [rowsByPath, health, open, closed] = await Promise.all([
     readFleet(src.db, src.routes),
@@ -708,27 +759,53 @@ export async function readAndTick(src: FleetSources, write: boolean) {
     src.gh.listOpenIssues(),
     src.gh.listClosedIssues(),
   ]);
-  return watchdogTick({
+  const listing = [...open, ...closed];
+  const tick = await watchdogTick({
     routes: src.routes,
     rowsByPath,
     entries: new Map(health.routes.map((e) => [e.path, e])),
-    listing: [...open, ...closed],
+    listing,
     writer: write ? src.gh : null,
     at: new Date().toISOString(),
   });
+  return { ...tick, listing };
 }
 
 export type YieldPayload = { yielded: YieldedTo };
 
-// The normal run: the yield, and only without one a GitHub request.
+async function digestAfter(src: FleetSources, tick: Awaited<ReturnType<typeof readAndTick>>, startedAt: string, write: boolean, warn?: (w: string) => void) {
+  if (!src.digest) return null;
+  const opened = tick.payload.actions.filter((a) => a.op === "open");
+  return src.digest({ listing: tick.listing, active: tick.active, muted: tick.plan.muted, opened, startedAt, write, ...(warn ? { warn } : {}) });
+}
+
+// The normal run: the yield, and only without one a GitHub request; then the
+// reconcile, `onReconciled` (the route's log line), and the digest last. A
+// digest that throws fails the run after the reconcile's writes have landed
+// and its line has printed.
 export async function watchdogRun(
   src: FleetSources,
   runId: number,
+  hooks: { onReconciled?(payload: WatchdogPayload): void } = {},
 ): Promise<{ payload: WatchdogPayload | YieldPayload; chronicErr?: string }> {
+  const startedAt = new Date().toISOString();
   const earlier = await earlierWatchdogRun(src.db, runId);
   if (earlier) return { payload: { yielded: earlier } };
-  const { payload, chronicErr } = await readAndTick(src, true);
-  return { payload, chronicErr };
+  const tick = await readAndTick(src, true);
+  hooks.onReconciled?.(tick.payload);
+  const warnings: string[] = [];
+  const digest = await digestAfter(src, tick, startedAt, true, (w) => warnings.push(w));
+  const chronicErr = [tick.chronicErr, ...warnings].filter((w): w is string => w != null && w !== "").join("; ") || undefined;
+  return { payload: digest ? { ...tick.payload, digest } : tick.payload, chronicErr };
+}
+
+// ?dry=1: the same reads and plan, GitHub never written, and the digest
+// composed up to its own `to`, due or not, with its body (HO 850).
+export async function watchdogDry(src: FleetSources): Promise<WatchdogPayload> {
+  const startedAt = new Date().toISOString();
+  const tick = await readAndTick(src, false);
+  const digest = await digestAfter(src, tick, startedAt, false);
+  return digest ? { ...tick.payload, digest } : tick.payload;
 }
 
 // ── The self-test (HO 848) ──────────────────────────────────────────────────
