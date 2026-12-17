@@ -3,10 +3,11 @@
 // .github/workflows/watchdog-alive.yml). No network, no store and no secret: the
 // SQL runs against an in-memory SQLite built from scripts/migrate.ts's own
 // cron_runs DDL (as check:rollover's case 5 does), the GitHub client against a
-// stub fetch, and the credentials are fake values set in this process. The six
+// stub fetch, and the credentials are fake values set in this process. The seven
 // cases (docs/handoffs/846-cron-watchdog.md § 2; case 5,
 // docs/handoffs/848-watchdog-hardening.md § 2; case 6,
-// docs/handoffs/849-watchdog-alert.md § 2):
+// docs/handoffs/849-watchdog-alert.md § 2; case 7 and case 5's last five
+// checks, docs/handoffs/850-watchdog-digest.md § 2):
 //   1. the conditions: a daily route's lone error reads failing and a sub-daily
 //      route's doesn't until its second in a row; orphaned counts as error; a
 //      success or timeout between two errors breaks the run; two timeouts in a
@@ -61,7 +62,13 @@
 //      `success` and fails `timeout`, `error`, `running`, a missing entry, an
 //      unhealthy one, a body that isn't JSON and a two-line health error, each
 //      on one line; no line of closeComment's output opens on a word and a
-//      colon;
+//      colon; and (HO 850) computeCronHealth, on the in-memory store, reads an
+//      `error` watchdog row under a newer yielded `success` as `last run
+//      error` and a chain of yields over a 4-hour-old `success` as stale,
+//      skipYields sits on the watchdog's entry alone, a self-test issue 11
+//      minutes old closes as not planned with its comment while one 2 minutes
+//      old and a stranger's stay, and the stranded close comes last under the
+//      cap and runs through watchdogTick (the review's);
 //   6. the alert (HO 849), scripts/watchdog-alert.mjs and its workflow: decide
 //      answers § 1.A's sentence for each of CRON_ROUTES' 19 paths in each of
 //      the four kinds by OWNER, MEMBER and COLLABORATOR, and skips each of
@@ -91,7 +98,36 @@
 //      `contents: read` and `issues: write` alone, runs its one job for the
 //      three associations with no permissions of its own, runs checkout and
 //      then the script with GITHUB_TOKEN from github.token and nothing else,
-//      and holds no `${{` in a `run:`.
+//      and holds no `${{` in a `run:`;
+//   7. the digest (HO 850), lib/watchdog-digest.ts, scripts/watchdog-digest.mjs
+//      and its workflow: the window and the due rule on a fixed clock (a first
+//      digest, 15:25 UTC due and 14:25 and 16:25 not, a 15:25 run missed and
+//      picked up at 16:25 over a window to 16:20, a `through` 9 days back cut
+//      to 7); the standing issue (a stranger's marker, a pull request and a
+//      marker on the second line pass it by, the lower of two is edited and
+//      the other closed, the not-planned mute, a new issue after a completed
+//      close, a reopened one); each counted kind on planted rows with its
+//      edges (a failing row an open incident holds listed once, a slot whose
+//      row started 46 s in, the slot at `to` answered past it, slots before a
+//      route's first row, a warning on 7 of 14 earlier rows standing and one
+//      on 6 not, a slow route at exactly twice and half, a hair under each, on
+//      4 earlier rows and on its second day), the body against its golden
+//      copy, every sentence of § 1.F, the fake values redacted, `@someone` and
+//      a backtick inert, a pipe unescaped, the 21st bullet folded, the
+//      marker's `items`; the run on a recording client (the digest's write
+//      last, no digest read on a run that isn't due or yields, a PATCH that
+//      answers 502 twice throwing its path and status after the reconcile's
+//      writes, ?dry=1 writing nothing); the warnings' round trip through the
+//      wrapper's join and the digest's split, no route file joining a
+//      chronicErr on `; ` or a pipe, each softTimeoutMs equal to its route
+//      file's; the script and its workflow in case 6's shape; and the review's
+//      additions: the window open at `from` and closed at `to` for slots, a
+//      row 4:59 after its slot in time and one 5:00 after late, a baseline of
+//      exactly 5 rows, seconds under 10 with one decimal, an `orphaned` row as
+//      a failure, a route's warnings in its newest rows' order with their newest
+//      text, `2 routes had`, a stranger's closed digest issue muting nothing, a
+//      muted incident reaching the digest through the run, and a label that
+//      doesn't land warning `digest label unavailable` into the run's chronicErr.
 //
 // THE CONTROLS. A case passes only if every check holds on the tree AND every
 // mutant the handoff names reads red on at least one check, each mutant its own
@@ -137,15 +173,33 @@
 // or an answer, and each workflow mutant changed the text. The entry-point
 // runs write their event files in a directory of their own under .cache/
 // (gitignored, mkdtemp's `check-watchdog-849-` prefix) and remove it.
+// HO 850. Case 5 gains two mutants: a store client that drops the yield clause
+// from the health reads, and a plan that ages every self-test issue past 10
+// minutes; its controls add that each changed a query or an issue. Case 7's
+// mutants: a digest due on every run; a window fixed at 24 hours; a marker
+// trusted from any author; the mute ignored; every warning counted, the
+// half-limit test dropped and the day-before test dropped, each DIGEST_RULES
+// with one number changed (case 1's rules object); slots matched against rows
+// up to `to` alone; the span without redactSecrets, the tree's composition
+// with the credentials unset, since redactSecrets reads them at call time; the
+// digest ahead of the reconcile; a warning's inner `; ` left in, a chronicText
+// mirror with one flag; a script that answers every edit, one that answers
+// `items=0`, and the workflow without its `startsWith`. Its controls: the
+// mirrors equal, the recording client's log holding the edit, the stub logging
+// the edit's POST, each composition changing an input, each rules mutant
+// changing one number, and the route-file and soft-timeout readers flagging
+// their plants. Its entry-point runs use mkdtemp's `check-watchdog-850-` prefix.
 //
 //   npm run check:watchdog
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createClient, type Client } from "@libsql/client";
 import { load as loadYaml } from "js-yaml";
-import { CRON_ROUTES, type CronRoute } from "../lib/cron-health";
+import ts from "typescript";
+import { CRON_ROUTES, computeCronHealth, type CronHealth, type CronRoute } from "../lib/cron-health";
+import { WARNING_SEPARATOR as CRON_LOG_SEPARATOR, chronicText } from "../lib/cron-log";
 import {
   createGitHubClient,
   type GitHubClient,
@@ -163,6 +217,7 @@ import {
   evaluateFleet,
   evaluateRoute,
   executePlan,
+  formatMT,
   isStale,
   marker,
   openBody,
@@ -170,9 +225,11 @@ import {
   planReconcile,
   readFleet,
   runSelftest,
+  watchdogDry,
   watchdogIssues,
   watchdogRun,
   watchdogTick,
+  type Action,
   type CloseAction,
   type CloseContext,
   type Condition,
@@ -187,9 +244,28 @@ import {
   type SelftestOpts,
   type SelftestResult,
   type WatchdogIssue,
+  type WatchdogKind,
   type WatchdogPayload,
   type YieldPayload,
 } from "../lib/watchdog";
+import {
+  DEFAULT_SOFT_TIMEOUT_MS as DIGEST_DEFAULT_SOFT_TIMEOUT_MS,
+  DIGEST_MARKER_LINE,
+  DIGEST_RULES,
+  WARNING_SEPARATOR as DIGEST_WARNING_SEPARATOR,
+  composeDigest,
+  digestTick,
+  digestWindow,
+  incidentsOf,
+  parseDigestMarker,
+  readDigestRows,
+  seconds,
+  standingIssue,
+  warningName,
+  warningsOf,
+  type DigestIncident,
+  type DigestRules,
+} from "../lib/watchdog-digest";
 import { judge } from "./watchdog-alive.mjs";
 
 // The dead-man's import ran no main(): main() sets process.exitCode on any
@@ -234,6 +310,8 @@ function ddl(re: RegExp, what: string): string {
 }
 const CRON_RUNS_DDL = ddl(/`(CREATE TABLE IF NOT EXISTS cron_runs \([\s\S]*?\))`/, "cron_runs table");
 const CRON_RUNS_INDEX = ddl(/`(CREATE INDEX IF NOT EXISTS idx_cron_runs_route_started ON cron_runs\(route, started_at DESC\))`/, "route index");
+// HO 850: computeCronHealth reads markets' entry from market_ticks, so the store holds the table (empty).
+const MARKET_TICKS_DDL = ddl(/`(CREATE TABLE IF NOT EXISTS market_ticks \([\s\S]*?\))`/, "market_ticks table");
 
 type Seed = { route: string; status: string; at: number; err?: string; payload?: string };
 const PAYLOAD_SENTINEL = "PAYLOAD-SENTINEL-846";
@@ -248,6 +326,7 @@ async function store(rows: Seed[]): Promise<Client> {
     shared = createClient({ url: ":memory:" });
     await shared.execute(CRON_RUNS_DDL);
     await shared.execute(CRON_RUNS_INDEX);
+    await shared.execute(MARKET_TICKS_DDL);
   }
   const db = shared;
   await db.execute("DELETE FROM cron_runs");
@@ -1066,6 +1145,9 @@ type C5 = {
   selftest(gh: SelftestStub, clock: Clock): Promise<SelftestResult>;
   judge(status: number, text: string): Judged;
   closeComment(a: CloseAction, ctx: CloseContext): string;
+  // HO 850: /api/health's read and the reconcile's plan with the stranded self-test sweep.
+  health(db: Store): Promise<CronHealth>;
+  plan(active: Condition[], issues: WatchdogIssue[], listed: Set<string>, cap: number, at: string): Plan;
 };
 const sources5 = (db: Store, gh: RecordingGitHub): FleetSources => ({
   db,
@@ -1079,10 +1161,14 @@ const here5: C5 = {
   selftest: (gh, clock) => runSelftest(gh, clockOpts(clock)),
   judge: (status, text) => judge(status, text) as Judged,
   closeComment,
+  health: (db) => computeCronHealth(db),
+  plan: (a, i, l, c, at) => planReconcile(a, i, l, c, at),
 };
 
 // The yield's query, found by its ORDER BY; each rewrite counts the queries it changed.
-const c5Seen = { runningOnly: 0, idCompare: 0, window: 0, twin: 0, callsOnARun: 0, lists: 0, copyChanged: 0 };
+const c5Seen = { runningOnly: 0, idCompare: 0, window: 0, twin: 0, callsOnARun: 0, lists: 0, copyChanged: 0, yieldClause: 0, anyAge: 0 };
+// HO 850: the clause lib/cron-health.ts adds to both reads for a skipYields entry.
+const YIELD_CLAUSE = / AND \(CASE WHEN json_valid\(payload\) THEN json_extract\(payload, '\$\.payload\.yielded'\) END\) IS NULL/;
 const isYieldQuery = (s: Stmt) => /ORDER BY id LIMIT 1/.test(s.sql) && /WHERE route = \? AND id < \?/.test(s.sql);
 const rewriting = (db: Store, fn: (s: Stmt) => Stmt, seen: keyof typeof c5Seen): Store =>
   through(db as Client, (s) => {
@@ -1162,6 +1248,38 @@ const mutants5: { name: string; impl: C5 }[] = [
         const s = closeComment(a, ctx);
         return TODAY_LABELED.test(s) ? (c5Seen.copyChanged++, `Cleared: ${s}`) : s;
       },
+    },
+  },
+  {
+    name: "drop the yield clause (HO 850)",
+    impl: {
+      ...here5,
+      health: (db) =>
+        computeCronHealth(
+          through(db as Client, (s) => {
+            if (typeof (s as unknown) === "string" || !YIELD_CLAUSE.test(s.sql)) return s;
+            c5Seen.yieldClause++;
+            return { ...s, sql: s.sql.replace(YIELD_CLAUSE, "") };
+          }),
+        ),
+    },
+  },
+  {
+    name: "sweep self-test issues at any age (HO 850)",
+    impl: {
+      ...here5,
+      plan: (a, i, l, c, at) =>
+        planReconcile(
+          a,
+          i.map((x) => {
+            if (x.kind !== "selftest" || x.createdAt == null) return x;
+            c5Seen.anyAge++;
+            return { ...x, createdAt: "2000-01-01T00:00:00.000Z" };
+          }),
+          l,
+          c,
+          at,
+        ),
     },
   },
 ];
@@ -1373,6 +1491,95 @@ async function case5(v: C5, isHere: boolean): Promise<Check[]> {
         outputs[1]!.startsWith("`/api/cron/amendments` no longer reads failing.") &&
         outputs[0]!.startsWith("Cleared by row 3, `success`"),
       note: [outputs[6], outputs[4], outputs[1], outputs[0]].map((o) => o!.split(" The watchdog closed")[0]).join(" | "),
+    });
+  }
+  // HO 850, HO 848's flag 1: /api/health reads past a yielded watchdog run.
+  {
+    const yieldedPayload = (id: number) => JSON.stringify({ ok: true, elapsedMs: 40, payload: { yielded: { id, startedAt: iso(now - 60_000), status: "running" } } });
+    const plain = JSON.stringify({ ok: true, elapsedMs: 900, payload: { watched: 18 } });
+    {
+      const db = await store([
+        { route: WATCHDOG_PATH, status: "success", at: now - HOUR, payload: plain },
+        { route: WATCHDOG_PATH, status: "error", at: now - 60_000, err: "planted watchdog failure", payload: JSON.stringify({ ok: false, elapsedMs: 1, error: "planted", status: "error" }) },
+        { route: WATCHDOG_PATH, status: "success", at: now - 30_000, payload: yieldedPayload(2) },
+      ]);
+      const h = await v.health(db);
+      const e = h.routes.find((x) => x.path === WATCHDOG_PATH);
+      checks.push({
+        what: "computeCronHealth reads an `error` watchdog row under a newer yielded `success` as `last run error` (HO 850)",
+        ok: e?.lastStatus === "error" && e.healthy === false && e.note === "last run error" && h.unhealthy.includes(WATCHDOG_PATH),
+        note: JSON.stringify({ lastStatus: e?.lastStatus, healthy: e?.healthy, note: e?.note }),
+      });
+    }
+    {
+      const db = await store([
+        { route: WATCHDOG_PATH, status: "success", at: now - 4 * HOUR, payload: plain },
+        ...[3 * HOUR, 2 * HOUR, HOUR, MIN].map((ago) => ({ route: WATCHDOG_PATH, status: "success", at: now - ago, payload: yieldedPayload(1) })),
+      ]);
+      const h = await v.health(db);
+      const e = h.routes.find((x) => x.path === WATCHDOG_PATH);
+      checks.push({
+        what: "a chain of yields over a 4-hour-old `success` reads stale (HO 850)",
+        ok: e?.healthy === false && e.freshAt === iso(now - 4 * HOUR) && e.note === "no success/timeout in 4.0h (> 3.0h)",
+        note: JSON.stringify({ freshAt: e?.freshAt, healthy: e?.healthy, note: e?.note }),
+      });
+    }
+    {
+      // The clause rides the watchdog's entry alone: a news row whose payload holds `yielded` still reads.
+      const db = await store([
+        { route: "/api/cron/news", status: "error", at: now - 20 * MIN, err: "planted" },
+        { route: "/api/cron/news", status: "success", at: now - 5 * MIN, payload: yieldedPayload(1) },
+      ]);
+      const h = await v.health(db);
+      const e = h.routes.find((x) => x.path === "/api/cron/news");
+      checks.push({
+        what: "skipYields sits on the watchdog's entry alone, so another route's newest row still reads (HO 850)",
+        ok: CRON_ROUTES.filter((r) => r.skipYields).map((r) => r.path).join(",") === WATCHDOG_PATH && e?.lastStatus === "success" && e.healthy === true,
+        note: JSON.stringify({ lastStatus: e?.lastStatus, healthy: e?.healthy }),
+      });
+    }
+  }
+
+  // HO 850, HO 848's flag 7: a normal run closes a stranded self-test issue.
+  {
+    const at = iso(now);
+    const selftest = (n: number, minsAgo: number, assoc = "OWNER"): IssueListing => ({ number: n, state: "open", body: `${marker(WATCHDOG_PATH, "selftest")}\n\nbody`, author_association: assoc, created_at: iso(now - minsAgo * MIN) });
+    const listing = [selftest(20, 11), selftest(21, 2), selftest(22, 60, "NONE")];
+    const plan = v.plan([], watchdogIssues(listing), LISTED, WRITE_CAP, at);
+    const gh = new FakeGitHub(() => at);
+    for (const i of listing) gh.add({ number: i.number, state: "open", body: i.body!, author_association: i.author_association });
+    await executePlan(plan, gh, { routes: CRON_ROUTES, rowsByPath: new Map(), entries: new Map(), active: [], at });
+    const comment = gh.issues.find((i) => i.number === 20)?.comments[0];
+    checks.push({
+      what: "a self-test issue 11 minutes old closes as not planned with its comment; one 2 minutes old and a stranger's stay (HO 850)",
+      ok:
+        gh.writes.join(",") === "comment 20,close 20 not_planned" &&
+        comment === `The self-test that opened this at ${formatMT(iso(now - 11 * MIN))} didn't close it, so the watchdog closes it as *not planned* at ${formatMT(at)}.`,
+      note: `${gh.writes.join(", ")}; ${comment ?? "no comment"}`,
+    });
+    // Under the cap: 6 opens, a cleared close and the stranded close fill 10 writes, the stranded last; 8 opens
+    // and the cleared close defer it.
+    const opens = (n: number): Condition[] =>
+      CRON_ROUTES.filter((r) => r.path !== WATCHDOG_PATH && r.path !== "/api/cron/news").slice(0, n).map((r) => ({ route: r.path, kind: "failing", since: iso(T0), rows: [], threshold: 1 }));
+    const issues = watchdogIssues([...listing, { number: 30, state: "open", body: failingMarker("/api/cron/news"), author_association: "OWNER" }]);
+    const six = v.plan(opens(6), issues, LISTED, WRITE_CAP, at);
+    const eight = v.plan(opens(8), issues, LISTED, WRITE_CAP, at);
+    const tag = (a: Action) => (a.op === "open" ? "open" : `close ${a.issue}`);
+    checks.push({
+      what: "the stranded close comes after the run's other closes, under the same cap (HO 850)",
+      ok:
+        six.run.map(tag).join(",") === "open,open,open,open,open,open,close 30,close 20" && six.deferred.length === 0 &&
+        eight.run.map(tag).join(",") === "open,open,open,open,open,open,open,open,close 30" && eight.deferred.map(tag).join(",") === "close 20",
+      note: `6: ${six.run.map(tag).join(",")} | 8: ${eight.run.map(tag).join(",")}, deferred ${eight.deferred.map(tag).join(",")}`,
+    });
+    // The review's: the route's own path, watchdogTick, hands the run's `at` to the sweep.
+    const gh2 = new FakeGitHub(() => at);
+    for (const i of listing) gh2.add({ number: i.number, state: "open", body: i.body!, author_association: i.author_association });
+    const tick = await watchdogTick({ routes: CRON_ROUTES, rowsByPath: new Map(), entries: entriesFor(), listing: listing.map((i) => ({ ...i })), writer: gh2, at });
+    checks.push({
+      what: "watchdogTick, the route's path, closes the stranded self-test issue too (HO 850)",
+      ok: JSON.stringify(tick.payload.actions) === JSON.stringify([{ op: "close", route: WATCHDOG_PATH, kind: "selftest", issue: 20 }]) && gh2.writes.join(",") === "comment 20,close 20 not_planned",
+      note: `${JSON.stringify(tick.payload.actions)}; ${gh2.writes.join(", ")}`,
     });
   }
   return checks;
@@ -1902,6 +2109,1042 @@ async function case6(v: C6, isHere: boolean): Promise<Check[]> {
   return checks;
 }
 
+// ── 7. The digest (HO 850) ──────────────────────────────────────────────────
+// scripts/watchdog-digest.mjs, imported as case 6 imports the alert: console.log watched and the runner's two
+// inputs unset (case 6 left them unset), so a main() run at import would print its FAIL line.
+const digestImport = { printed: [] as string[], exitBefore: process.exitCode, exitAfter: process.exitCode };
+const digestScript = await (async () => {
+  const log = console.log;
+  console.log = (...a: unknown[]) => void digestImport.printed.push(a.map(String).join(" "));
+  try {
+    return await import("./watchdog-digest.mjs");
+  } finally {
+    console.log = log;
+  }
+})();
+digestImport.exitAfter = process.exitCode;
+
+const DAY = 24 * HOUR;
+// The window every fixture here reads: Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, the 15:25 UTC run's.
+const F7 = "2026-12-05T15:20:00.000Z";
+const T7 = "2026-12-06T15:20:00.000Z";
+const F7ms = Date.parse(F7);
+const T7ms = Date.parse(T7);
+const at7 = (s: string) => Date.parse(s.endsWith("Z") ? s : `${s}Z`);
+
+// Rows for the kinds fixture: one per slot (or per given time), each at its slot plus 20 s unless told
+// otherwise, `first` ones inserted ahead of the rest so their ids are 1, 2, 3.
+type Seed7 = { route: string; at: number; status: string; elapsed: number; err?: string | null; first?: boolean };
+function every(route: string, fromIso: string, stepMs: number, toIso: string, f: (slot: number) => Partial<Seed7> | null): Seed7[] {
+  const out: Seed7[] = [];
+  for (let s = at7(fromIso); s <= at7(toIso); s += stepMs) {
+    const o = f(s);
+    if (o == null) continue;
+    out.push({ route, at: s + 20_000, status: "success", elapsed: 10_000, ...o });
+  }
+  return out;
+}
+async function store7(seeds: readonly Seed7[]): Promise<Client> {
+  const db = await store([]);
+  const ordered = [...seeds.filter((s) => s.first), ...seeds.filter((s) => !s.first)];
+  await db.batch(
+    ordered.map((s) => ({
+      sql: `INSERT INTO cron_runs (route, started_at, ended_at, elapsed_ms, status, payload, error_message) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: [s.route, iso(s.at), iso(s.at + s.elapsed), s.elapsed, s.status, JSON.stringify({ sentinel: PAYLOAD_SENTINEL }), s.err ?? null],
+    })),
+    "write",
+  );
+  return db;
+}
+
+const P7 = {
+  amendments: AMENDMENTS.path,
+  committees: COMMITTEES.path,
+  nominations: NOMINATIONS.path,
+  summarize: route("/api/cron/summarize").path,
+  kalshi: route("/api/cron/kalshi").path,
+  lda: route("/api/cron/lda").path,
+  billRosters: route("/api/cron/bill-rosters").path,
+  sync: route("/api/sync").path,
+  generalBallot: route("/api/cron/general-ballot").path,
+  ratingHistory: route("/api/cron/rating-history").path,
+  meetings: route("/api/cron/committee-meetings").path,
+  news: route("/api/cron/news").path,
+  syncVotes: route("/api/sync-votes").path,
+  raceChallengers: route("/api/cron/race-challengers").path,
+};
+
+// The kinds fixture (§ 2's "each counted kind once on planted rows, with its edges"), Nov 20 to Dec 6:
+//   amendments      daily, the window's run an error an open incident (#4) holds: listed once, as the incident;
+//   committees      every 6 h, one of the window's 4 an error carrying the fake CRON_SECRET, the next a success;
+//   nominations     daily, the window's run an error carrying `@someone`, a backtick and a pipe, muted by #5;
+//   summarize       every 10 min from Dec 5 14:00 UTC: no row for Dec 6 03:00, the 09:00 row 46 s in, and the
+//                   15:20 slot (at `to`) answered by a row 30 s after it, past `to`;
+//   kalshi          every 2 h, its first row Dec 6 06:15 UTC: the window's earlier slots don't count;
+//   lda             daily: a warning on 7 of the 14 earlier success rows (standing), one on 6 (known), and a new
+//                   one carrying the fake token;
+//   bill-rosters    every 3 h at 290 s: the window's median 145 s, exactly twice the 72.5 s baseline and half the limit;
+//   /api/sync       every 6 h at 290 s: 199.999 s against 100 s, a hair under twice;
+//   general-ballot  every 2 h at 290 s: 144.999 s against 50 s, a hair under half;
+//   rating-history  daily at 55 s: 50 s against 10 s on 4 earlier rows;
+//   committee-meetings  every 12 h at 55 s: 40 s against 10 s today and the day before, its second day.
+const ROW_AM = "2026-12-06T07:00:00";
+const ROW_COM = "2026-12-06T00:05:00";
+const ROW_NOM = "2026-12-06T09:00:00";
+const LDA_FRESH = `lda gaps: 1 inserted (${FAKE_TOKEN})`;
+const KINDS: Seed7[] = [
+  ...every(P7.amendments, "2026-11-20T07:00:00", DAY, "2026-12-06T07:00:00", (s) =>
+    s === at7(ROW_AM) ? { status: "error", elapsed: 15_050, err: "The operation was aborted due to timeout", first: true } : { elapsed: 8_000 }),
+  ...every(P7.committees, "2026-11-20T00:05:00", 6 * HOUR, "2026-12-06T12:05:00", (s) =>
+    s === at7(ROW_COM) ? { status: "error", elapsed: 30_000, err: `committees list step failed: key ${FAKE_CRON_SECRET} rejected`, first: true } : { elapsed: 30_000 }),
+  ...every(P7.nominations, "2026-11-20T09:00:00", DAY, "2026-12-06T09:00:00", (s) =>
+    s === at7(ROW_NOM) ? { status: "error", elapsed: 15_000, err: "planted @someone `tick` | pipe", first: true } : { elapsed: 6_000 }),
+  ...every(P7.summarize, "2026-12-05T14:00:00", 10 * MIN, "2026-12-06T15:20:00", (s) =>
+    s === at7("2026-12-06T03:00:00") ? null : s === at7("2026-12-06T09:00:00") ? { at: s + 46_000, elapsed: 5_000 } : s === T7ms ? { at: s + 30_000, elapsed: 5_000 } : { elapsed: 5_000 }),
+  ...every(P7.kalshi, "2026-12-06T06:15:00", 2 * HOUR, "2026-12-06T14:15:00", () => ({ elapsed: 2_000 })),
+  ...every(P7.lda, "2026-11-20T08:00:00", DAY, "2026-12-06T08:00:00", (s) => {
+    const d = new Date(s).getUTCDate();
+    const m = new Date(s).getUTCMonth();
+    if (m === 11 && d === 6) return { elapsed: 20_000, err: `${LDA_FRESH}; lda store-only: abc-123; lda gaps unresolved: 2` };
+    if (m === 10 && d >= 22 && d <= 28) return { elapsed: 20_000, err: `lda gaps unresolved: ${d}` };
+    if ((m === 10 && d >= 29) || (m === 11 && d <= 4)) return { elapsed: 20_000, err: `lda store-only: uuid-${d}` };
+    return { elapsed: 20_000 };
+  }),
+  ...every(P7.billRosters, "2026-11-20T00:40:00", 3 * HOUR, "2026-12-06T12:40:00", (s) => ({ elapsed: s > F7ms ? 145_000 : 72_500 })),
+  ...every(P7.sync, "2026-11-20T00:00:00", 6 * HOUR, "2026-12-06T12:00:00", (s) => ({ elapsed: s > F7ms ? 199_999 : 100_000 })),
+  ...every(P7.generalBallot, "2026-11-20T00:20:00", 2 * HOUR, "2026-12-06T14:20:00", (s) => ({ elapsed: s > F7ms ? 144_999 : 50_000 })),
+  ...every(P7.ratingHistory, "2026-12-02T15:00:00", DAY, "2026-12-06T15:00:00", (s) => ({ elapsed: s > F7ms ? 50_000 : 10_000 })),
+  ...every(P7.meetings, "2026-11-20T00:50:00", 12 * HOUR, "2026-12-06T12:50:00", (s) => ({ elapsed: s > F7ms - DAY ? 40_000 : 10_000 })),
+];
+const MT7 = (s: string) => formatMT(iso(at7(s) + 20_000));
+const GOLDEN_DIGEST = [
+  "<!-- watchdog-digest through=2026-12-06T15:20Z items=5 -->",
+  "",
+  "5 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 182 runs.",
+  "",
+  "### 1 incident is open",
+  "",
+  "- `/api/cron/amendments` failed its last run, at Dec 6, 12:00 AM MT (#4). Row 1, the newest, reads `The operation was aborted due to timeout`.",
+  "",
+  "### 1 route had a run fail or time out",
+  "",
+  "- `/api/cron/committees` failed 1 of its 4 runs, row 2 at Dec 5, 5:05 PM MT, and its next run succeeded. It reads `committees list step failed: key [REDACTED:CRON_SECRET] rejected`.",
+  "",
+  "### 1 route missed a slot",
+  "",
+  "- `/api/cron/summarize` has no run for 1 of its 144 slots, at Dec 5, 8:00 PM MT.",
+  "",
+  "### 1 route takes twice as long as it did",
+  "",
+  "- `/api/cron/bill-rosters` took a median 145 s over 8 runs, against a two-week median of 73 s and a limit of 290 s.",
+  "",
+  "### 1 warning is new",
+  "",
+  "- `/api/cron/lda` warned on its one run, with `lda gaps: 1 inserted ([REDACTED:WATCHDOG_GITHUB_TOKEN])`.",
+  "",
+  "<details>",
+  "<summary>4 already known</summary>",
+  "",
+  "- `/api/cron/nominations` failed its last run, at Dec 6, 2:00 AM MT, muted by #5. Row 3, the newest, reads `planted @someone 'tick' | pipe`.",
+  "- `/api/cron/committee-meetings` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.",
+  "- `/api/cron/lda` warned on its one run, and on 6 of 14 in the two weeks before, with `lda store-only: abc-123`.",
+  "- `/api/cron/lda` warns on most runs, 1 of 1 here and 7 of 14 in the two weeks before, with `lda gaps unresolved: 2`.",
+  "",
+  "</details>",
+  "",
+  "<!-- /watchdog-digest -->",
+].join("\n");
+const GOLDEN_BODY = `${GOLDEN_DIGEST}\n\nThe watchdog rewrites this issue each morning, and a morning with something to report also gets a comment that mentions the repo's owner. Closing it as *not planned* stops the digest, and reopening it starts it again.`;
+
+// A RunRow written out, for the in-memory fixtures that need no store.
+let rowId = 500;
+const r7 = (at: string, status = "success", elapsed = 10_000, err: string | null = null): RunRow => ({
+  id: rowId++,
+  started_at: iso(at7(at) + 20_000),
+  ended_at: iso(at7(at) + 20_000 + elapsed),
+  elapsed_ms: elapsed,
+  status,
+  error_message: err,
+});
+
+// The digest's events, as GitHub writes them: on CSU-J3/cbt, issue 8, by OWNER, unless told otherwise.
+type DigestEvent = { action: string; issue: AlertIssue | null; repository: { name: string; owner: { login: string } }; changes?: { body?: { from?: unknown } } };
+type DigestDecision =
+  | { act: "comment"; owner: string; repo: string; number: number; through: string; items: number; body: string }
+  | { act: "skip"; number: number | null; reason: string }
+  | { act: "fail"; why: string };
+const digestBody = (through: string, items: number, text = "6 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 249 runs.") =>
+  `<!-- watchdog-digest through=${through} items=${items} -->\n\n${text}\n\n<!-- /watchdog-digest -->\n\nThe watchdog rewrites this issue each morning.`;
+const digestEvent = (
+  action: string,
+  body: string | null,
+  over: { association?: string | null; pr?: boolean; from?: string | null; number?: number; owner?: string; repo?: string; noIssue?: boolean } = {},
+): DigestEvent => {
+  const issue: AlertIssue = { number: over.number ?? 8, title: "watchdog: daily digest", body };
+  if (over.association !== null) issue.author_association = over.association ?? "OWNER";
+  if (over.pr) issue.pull_request = { url: "https://api.github.com/repos/CSU-J3/cbt/pulls/8" };
+  return {
+    action,
+    issue: over.noIssue ? null : issue,
+    repository: { name: over.repo ?? "cbt", owner: { login: over.owner ?? "CSU-J3" } },
+    ...(over.from === undefined || over.from === null ? {} : { changes: { body: { from: over.from } } }),
+  };
+};
+
+// lib/cron-log.ts's chronicText, with one flag per mutant (the control: with no flag it equals the tree's on
+// every input here).
+const mirrorChronic = (c: string | readonly string[] | undefined, f: { keepInner?: boolean } = {}): string | undefined => {
+  if (c === undefined || typeof c === "string") return c;
+  if (c.length === 0) return undefined;
+  return c.map((w) => (f.keepInner ? w : w.split("; ").join(", "))).join("; ");
+};
+const CHRONIC_INPUTS: (string | readonly string[] | undefined)[] = [
+  ["alpha: a; b", "bravo: c"],
+  ["one"],
+  [],
+  "a string; stored as it comes",
+  undefined,
+  ["x;y", "; leading", "trailing; ", "two; inner; ones"],
+];
+
+// The route files' chronicErr and softTimeoutMs, read with the TypeScript parser.
+function chronicJoinFindings(file: string, text: string): string[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const decls = new Map<string, ts.Expression>();
+  const visitDecl = (n: ts.Node) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) decls.set(n.name.text, n.initializer);
+    ts.forEachChild(n, visitDecl);
+  };
+  visitDecl(sf);
+  const badJoins = (n: ts.Node): string[] => {
+    const out: string[] = [];
+    const visit = (x: ts.Node) => {
+      if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && x.expression.name.text === "join") {
+        const arg = x.arguments[0];
+        if (arg && ts.isStringLiteralLike(arg) && (arg.text === "; " || arg.text.includes("|"))) out.push(x.getText());
+      }
+      ts.forEachChild(x, visit);
+    };
+    visit(n);
+    return out;
+  };
+  // The expression's value, through parentheses, a conditional's branches, `||`, `??` and one identifier.
+  const values = (e: ts.Expression, depth = 0): ts.Expression[] => {
+    if (ts.isParenthesizedExpression(e)) return values(e.expression, depth);
+    if (ts.isConditionalExpression(e)) return [...values(e.whenTrue, depth), ...values(e.whenFalse, depth)];
+    if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.BarBarToken || e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)) return [...values(e.left, depth), ...values(e.right, depth)];
+    if (ts.isIdentifier(e) && depth < 3 && decls.has(e.text) && e.text !== "chronicErr") return [e, ...values(decls.get(e.text)!, depth + 1)];
+    return [e];
+  };
+  const out: string[] = [];
+  const visit = (n: ts.Node) => {
+    let init: ts.Expression | undefined;
+    if (ts.isPropertyAssignment(n) && n.name.getText() === "chronicErr") init = n.initializer;
+    if (ts.isVariableDeclaration(n) && n.name.getText() === "chronicErr") init = n.initializer;
+    if (init) for (const v of values(init)) for (const j of badJoins(v)) out.push(`${file}: chronicErr from ${j}`);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return [...new Set(out)];
+}
+function routeFiles(dir = "app/api"): string[] {
+  const out: string[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = `${dir}/${e.name}`;
+    if (e.isDirectory()) out.push(...routeFiles(p));
+    else if (e.name === "route.ts") out.push(p);
+  }
+  return out.sort();
+}
+// A route file's soft timeout: the `softTimeoutMs` it hands wrapCronRoute, a literal or a const, or null
+// for none (lib/cron-log.ts's default).
+function fileSoftTimeout(file: string, text: string): number | null | string {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const consts = new Map<string, ts.Expression>();
+  const found: ts.Expression[] = [];
+  const visit = (n: ts.Node) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) consts.set(n.name.text, n.initializer);
+    if (ts.isPropertyAssignment(n) && n.name.getText() === "softTimeoutMs") found.push(n.initializer);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  const num = (e: ts.Expression | undefined): number | string => {
+    if (e && ts.isNumericLiteral(e)) return Number(e.text.replace(/_/g, ""));
+    if (e && ts.isIdentifier(e) && consts.has(e.text)) return num(consts.get(e.text));
+    return `unresolved ${e?.getText() ?? "?"}`;
+  };
+  const vals = [...new Set(found.map((e) => num(e)))];
+  if (vals.length === 0) return null;
+  return vals.length === 1 ? vals[0]! : `several: ${vals.join(", ")}`;
+}
+const CRON_LOG_DEFAULT = Number(/^const DEFAULT_SOFT_TIMEOUT_MS = ([\d_]+);$/m.exec(readFileSync("lib/cron-log.ts", "utf8"))?.[1]?.replace(/_/g, "") ?? NaN);
+function softTimeoutProblems(routes: readonly CronRoute[]): string[] {
+  const out: string[] = [];
+  for (const r of routes) {
+    const file = `app${r.path}/route.ts`;
+    if (!existsSync(file)) {
+      out.push(`${r.path}: no ${file}`);
+      continue;
+    }
+    const v = fileSoftTimeout(file, readFileSync(file, "utf8"));
+    const want = typeof v === "number" ? v : v === null ? CRON_LOG_DEFAULT : NaN;
+    const reg = r.softTimeoutMs ?? DIGEST_DEFAULT_SOFT_TIMEOUT_MS;
+    if (reg !== want) out.push(`${r.path}: CRON_ROUTES ${reg}, ${file} ${v ?? `none (${CRON_LOG_DEFAULT})`}`);
+  }
+  return out;
+}
+
+// A GitHub client for the run checks: a fixed listing, every call recorded, editBody included.
+class DigestRecorder implements IssueReader, IssueWriter {
+  calls: string[] = [];
+  bodies = new Map<number, string>();
+  next = 90;
+  constructor(private open: IssueListing[], private closed: IssueListing[] = []) {}
+  async listOpenIssues() {
+    this.calls.push("list open");
+    return this.open;
+  }
+  async listClosedIssues() {
+    this.calls.push("list closed");
+    return this.closed;
+  }
+  async ensureLabel() {
+    this.calls.push("label");
+    return true;
+  }
+  async openIssue(title: string, body: string, labels: string[]) {
+    const n = this.next++;
+    this.calls.push(`open ${n} ${title}${labels.length ? ` [${labels.join(",")}]` : ""}`);
+    this.bodies.set(n, body);
+    return n;
+  }
+  async comment(issue: number, body: string) {
+    this.calls.push(`comment ${issue}`);
+    this.bodies.set(-issue, body);
+  }
+  async close(issue: number, reason: "completed" | "not_planned") {
+    this.calls.push(`close ${issue} ${reason}`);
+  }
+  async editBody(issue: number, body: string) {
+    this.calls.push(`edit ${issue}`);
+    this.bodies.set(issue, body);
+  }
+}
+// The marker's form of a whole ISO time: 2026-12-05T15:20Z.
+const mk = (isoTime: string) => `${isoTime.slice(0, 16)}Z`;
+const digestIssue = (n: number, through: string, over: Partial<IssueListing> = {}): IssueListing => ({
+  number: n,
+  state: "open",
+  body: digestBody(mk(through), 3),
+  author_association: "OWNER",
+  created_at: through,
+  ...over,
+});
+const isDigestRead = (s: Stmt) => /ORDER BY started_at, id/.test(s.sql) && /started_at > \?/.test(s.sql);
+
+type ComposeInput = Parameters<typeof composeDigest>[0];
+type C7 = {
+  window(startedAt: string, through: string | null): { from: string; to: string; due: boolean };
+  listing(l: readonly IssueListing[]): IssueListing[];
+  rules: DigestRules;
+  rows(m: Map<string, RunRow[]>, to: string): Map<string, RunRow[]>;
+  compose(input: ComposeInput, rules: DigestRules): ReturnType<typeof composeDigest>;
+  run(src: FleetSources, runId: number, hooks?: { onReconciled?(p: WatchdogPayload): void }): ReturnType<typeof watchdogRun>;
+  chronic(c: string | readonly string[] | undefined): string | undefined;
+  decide(e: DigestEvent): DigestDecision;
+  workflow: string;
+};
+const DIGEST_WF = ".github/workflows/watchdog-digest.yml";
+const digestWorkflow = existsSync(DIGEST_WF) ? readFileSync(DIGEST_WF, "utf8") : "";
+const DIGEST_IF = "contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.issue.author_association) && startsWith(github.event.issue.body, '<!-- watchdog-digest ')";
+const here7: C7 = {
+  window: (s, t) => digestWindow(s, t),
+  listing: (l) => [...l],
+  rules: DIGEST_RULES,
+  rows: (m) => m,
+  compose: (input, rules) => composeDigest(input, rules),
+  run: (src, runId, hooks) => watchdogRun(src, runId, hooks),
+  chronic: (c) => chronicText(c),
+  decide: (e) => digestScript.decide(e) as DigestDecision,
+  workflow: digestWorkflow,
+};
+const c7Seen = { due: 0, fixed: 0, trust: 0, mute: 0, upTo: 0, noRedact: 0, ahead: 0, everyEdit: 0, items0: 0, wfStarts: 0, editLogged: 0, stubPosts: 0, entryPrinted: 0, mirrorsHold: false, golden: false };
+const mutants7: { name: string; impl: C7 }[] = [
+  {
+    name: "a digest due on every run",
+    impl: {
+      ...here7,
+      window: (s, t) => {
+        const w = digestWindow(s, t);
+        if (!w.due) c7Seen.due++;
+        return { ...w, due: true };
+      },
+    },
+  },
+  {
+    name: "a window fixed at 24 hours",
+    impl: {
+      ...here7,
+      window: (s, t) => {
+        const w = digestWindow(s, t);
+        const from = iso(Date.parse(w.to) - DAY);
+        if (from !== w.from) c7Seen.fixed++;
+        return { ...w, from };
+      },
+    },
+  },
+  {
+    name: "a marker trusted from any author",
+    impl: {
+      ...here7,
+      listing: (l) =>
+        l.map((i) => {
+          if (i.author_association === "OWNER") return i;
+          c7Seen.trust++;
+          return { ...i, author_association: "OWNER" };
+        }),
+    },
+  },
+  {
+    name: "the mute ignored",
+    impl: {
+      ...here7,
+      listing: (l) =>
+        l.map((i) => {
+          if (!(i.state === "closed" && i.state_reason === "not_planned")) return i;
+          c7Seen.mute++;
+          return { ...i, state_reason: "completed" };
+        }),
+    },
+  },
+  { name: "every warning counted", impl: { ...here7, rules: { ...DIGEST_RULES, warningBaselineMs: 0 } } },
+  {
+    name: "slots matched against rows up to `to` alone",
+    impl: {
+      ...here7,
+      rows: (m, to) =>
+        new Map(
+          [...m].map(([k, rows]) => [
+            k,
+            rows.filter((r) => {
+              const keep = r.started_at <= to;
+              if (!keep) c7Seen.upTo++;
+              return keep;
+            }),
+          ]),
+        ),
+    },
+  },
+  { name: "the half-limit test dropped", impl: { ...here7, rules: { ...DIGEST_RULES, limitShare: 0 } } },
+  { name: "the day-before test dropped", impl: { ...here7, rules: { ...DIGEST_RULES, dayBeforeMs: 0 } } },
+  {
+    // redactSecrets reads the credentials' values from the environment at call time, so the tree's
+    // composition with them unset is the span without it.
+    name: "the span without redactSecrets",
+    impl: {
+      ...here7,
+      compose: (input, rules) => {
+        const saved = { c: process.env.CRON_SECRET, t: process.env.WATCHDOG_GITHUB_TOKEN };
+        delete process.env.CRON_SECRET;
+        delete process.env.WATCHDOG_GITHUB_TOKEN;
+        c7Seen.noRedact++;
+        try {
+          return composeDigest(input, rules);
+        } finally {
+          if (saved.c !== undefined) process.env.CRON_SECRET = saved.c;
+          if (saved.t !== undefined) process.env.WATCHDOG_GITHUB_TOKEN = saved.t;
+        }
+      },
+    },
+  },
+  {
+    // The digest first, on its own read of the listing, then the run without it.
+    name: "the digest ahead of the reconcile",
+    impl: {
+      ...here7,
+      run: async (src, runId, hooks) => {
+        if (!src.digest) return watchdogRun(src, runId, hooks);
+        const [open, closed] = [await src.gh.listOpenIssues(), await src.gh.listClosedIssues()];
+        c7Seen.ahead++;
+        const d = await src.digest({ listing: [...open, ...closed], active: [], muted: [], opened: [], startedAt: new Date().toISOString(), write: true });
+        const r = await watchdogRun({ ...src, digest: undefined }, runId, hooks);
+        return d && !("yielded" in r.payload) ? { ...r, payload: { ...r.payload, digest: d } } : r;
+      },
+    },
+  },
+  { name: "a warning's inner `; ` left in", impl: { ...here7, chronic: (c) => mirrorChronic(c, { keepInner: true }) } },
+  {
+    name: "a script that answers every edit",
+    impl: {
+      ...here7,
+      decide: (e) => {
+        if (e.action !== "edited") return here7.decide(e);
+        c7Seen.everyEdit++;
+        return here7.decide({ ...e, action: "opened" });
+      },
+    },
+  },
+  {
+    name: "one that answers `items=0`",
+    impl: {
+      ...here7,
+      decide: (e) => {
+        const b = e.issue?.body;
+        if (e.action !== "edited" || typeof b !== "string" || !/ items=0 -->/.test(b.split("\n")[0]!)) return here7.decide(e);
+        c7Seen.items0++;
+        return here7.decide({ ...e, issue: { ...e.issue!, body: b.replace(" items=0 -->", " items=1 -->") } });
+      },
+    },
+  },
+  (() => {
+    const text = digestWorkflow.replace(" && startsWith(github.event.issue.body, '<!-- watchdog-digest ')", "");
+    if (text !== digestWorkflow) c7Seen.wfStarts++;
+    return { name: "the workflow without its startsWith", impl: { ...here7, workflow: text } };
+  })(),
+];
+
+async function kindsDigest(v: C7) {
+  const db = await store7(KINDS);
+  const read = await readDigestRows(db, CRON_ROUTES, F7);
+  const am = read.get(P7.amendments)!.find((r) => r.id === 1)!;
+  const nom = read.get(P7.nominations)!.find((r) => r.id === 3)!;
+  const incidents: DigestIncident[] = [
+    { route: P7.amendments, kind: "failing", since: am.started_at, rows: [am], issue: 4, mutedBy: null },
+    { route: P7.nominations, kind: "failing", since: nom.started_at, rows: [nom], issue: null, mutedBy: 5 },
+  ];
+  return { read, out: v.compose({ routes: CRON_ROUTES, rowsByPath: v.rows(read, T7), incidents, from: F7, to: T7 }, v.rules) };
+}
+const lineOf = (digest: string, start: string) => digest.split("\n").find((l) => l.startsWith(`- ${start}`)) ?? null;
+
+async function case7(v: C7, isHere: boolean): Promise<Check[]> {
+  const checks: Check[] = [];
+
+  // The window and the due rule, on a fixed clock (the 15:25 UTC run's to is 15:20).
+  {
+    const w = (s: string, t: string | null) => v.window(s, t);
+    const first = w("2026-12-06T15:25:00.000Z", null);
+    const cut = w("2026-12-06T15:25:41.777Z", null);
+    const due = w("2026-12-06T15:25:00.000Z", "2026-12-05T15:20:00.000Z");
+    const early = w("2026-12-06T14:25:00.000Z", "2026-12-05T15:20:00.000Z");
+    const after = w("2026-12-06T16:25:00.000Z", "2026-12-06T15:20:00.000Z");
+    const missed = w("2026-12-06T16:25:00.000Z", "2026-12-05T15:20:00.000Z");
+    const old = w("2026-12-06T15:25:00.000Z", "2026-11-27T15:20:00.000Z");
+    checks.push({ what: "a first digest is due and reaches 24 hours back from the run's start less 5 minutes", ok: first.due && first.from === F7 && first.to === T7, note: JSON.stringify(first) });
+    checks.push({ what: "`to` is cut to the minute", ok: cut.to === T7 && cut.from === F7, note: JSON.stringify(cut) });
+    checks.push({ what: "the 15:25 UTC run is due on yesterday's digest, from its `through`", ok: due.due && due.from === F7 && due.to === T7, note: JSON.stringify(due) });
+    checks.push({ what: "the 14:25 run isn't, nor the 16:25 run after the 15:25 one wrote", ok: !early.due && !after.due, note: `${JSON.stringify(early)}; ${JSON.stringify(after)}` });
+    checks.push({ what: "a run missed at 15:25 is picked up at 16:25, over a window to 16:20", ok: missed.due && missed.from === F7 && missed.to === "2026-12-06T16:20:00.000Z", note: JSON.stringify(missed) });
+    checks.push({ what: "a `through` 9 days back is cut to 7", ok: old.due && old.from === "2026-11-29T15:20:00.000Z" && old.to === T7, note: JSON.stringify(old) });
+  }
+
+  // The standing issue.
+  {
+    const listing: IssueListing[] = [
+      digestIssue(40, F7, { author_association: "NONE" }),
+      digestIssue(41, F7, { pull_request: { url: "x" } }),
+      digestIssue(42, F7, { body: `A note first.\n${digestBody(mk(F7), 3)}` }),
+      digestIssue(43, F7),
+      digestIssue(39, F7, { state: "closed", state_reason: "not_planned", closed_at: "2026-12-01T00:00:00.000Z" }),
+    ];
+    const s = standingIssue(v.listing(listing));
+    checks.push({
+      what: "a stranger's marker, a pull request and a marker on the second line pass the standing issue by",
+      ok: s.standing?.number === 43 && s.extras.length === 0 && s.mutedBy === null,
+      note: `standing ${s.standing?.number ?? "none"}, extras ${s.extras.map((x) => x.number).join(",") || "none"}`,
+    });
+    const muteListing: IssueListing[] = [
+      digestIssue(60, F7, { state: "closed", state_reason: "completed", closed_at: "2026-12-01T00:00:00.000Z" }),
+      digestIssue(61, F7, { state: "closed", state_reason: "not_planned", closed_at: "2026-12-03T00:00:00.000Z" }),
+    ];
+    const m = standingIssue(v.listing(muteListing));
+    checks.push({ what: "with none open, a not-planned close on the last one closed mutes the digest", ok: m.standing === null && m.mutedBy?.number === 61, note: `muted by ${m.mutedBy?.number ?? "none"}` });
+    const fresh = standingIssue(v.listing([muteListing[1]!, digestIssue(62, F7, { state: "closed", state_reason: "completed", closed_at: "2026-12-04T00:00:00.000Z" })]));
+    checks.push({ what: "a completed close after it leaves no mute, so a new issue opens", ok: fresh.standing === null && fresh.mutedBy === null, note: `muted by ${fresh.mutedBy?.number ?? "none"}` });
+    // The review's: a stranger's closed digest issue, the last closed, mutes nothing.
+    const strangers = standingIssue(v.listing([digestIssue(62, F7, { state: "closed", state_reason: "completed", closed_at: "2026-12-04T00:00:00.000Z" }), digestIssue(63, F7, { state: "closed", state_reason: "not_planned", closed_at: "2026-12-05T00:00:00.000Z", author_association: "NONE" })]));
+    checks.push({ what: "a stranger's not-planned close on a digest issue, the last closed, mutes nothing", ok: strangers.standing === null && strangers.mutedBy === null, note: `muted by ${strangers.mutedBy?.number ?? "none"}` });
+
+    // digestTick on these, at the 15:25 UTC run, on a recording writer.
+    const tick = async (l: IssueListing[], startedAt = "2026-12-06T15:25:00.000Z") => {
+      const db = await store([]);
+      const gh = new DigestRecorder([], []);
+      let reads = 0;
+      const logged = through(db, (st) => {
+        if (isDigestRead(st)) reads++;
+        return st;
+      });
+      const out = await digestTick({ db: logged, routes: CRON_ROUTES, writer: gh, listing: v.listing(l), active: [], muted: [], opened: [], startedAt, write: true });
+      return { out, calls: gh.calls, bodies: gh.bodies, reads };
+    };
+    const two = await tick([digestIssue(52, F7), digestIssue(50, F7)]);
+    checks.push({
+      what: "of two open, the lower is edited and the other gets a comment naming it and a completed close",
+      ok: two.out?.op === "edited" && two.out.issue === 50 && two.calls.join(",") === "edit 50,comment 52,close 52 completed" && two.bodies.get(-52) === "The watchdog's digest lives on #50, so it closes this one as *completed*.",
+      note: `${JSON.stringify(two.out?.op)} ${two.calls.join(", ")}`,
+    });
+    const muted = await tick(muteListing);
+    checks.push({ what: "a due run on the mute writes nothing, reads no rows and answers `muted` with the issue", ok: JSON.stringify(muted.out) === JSON.stringify({ op: "muted", issue: 61 }) && muted.calls.length === 0 && muted.reads === 0, note: `${JSON.stringify(muted.out)}; calls ${muted.calls.join(",") || "none"}; reads ${muted.reads}` });
+    const opened = await tick([muteListing[1]!, digestIssue(62, F7, { state: "closed", state_reason: "completed", closed_at: "2026-12-04T00:00:00.000Z" })]);
+    checks.push({
+      what: "after a completed close, a due run opens `watchdog: daily digest`, labeled, its body opening on the marker",
+      ok: opened.out?.op === "opened" && opened.out.issue === 90 && opened.calls.join(",") === "label,open 90 watchdog: daily digest [watchdog]" && /^<!-- watchdog-digest through=2026-12-06T15:20Z items=\d+ -->\n/.test(opened.bodies.get(90) ?? ""),
+      note: `${JSON.stringify(opened.out?.op)} ${opened.calls.join(", ")}`,
+    });
+    // A label that doesn't land: the issue opens unlabeled and the run's chronicErr names it.
+    {
+      const db = await store([]);
+      const gh = new DigestRecorder([], []);
+      gh.ensureLabel = async () => (gh.calls.push("label"), false);
+      const warned: string[] = [];
+      const out = await digestTick({ db, routes: CRON_ROUTES, writer: gh, listing: [], active: [], muted: [], opened: [], startedAt: "2026-12-06T15:25:00.000Z", write: true, warn: (w) => warned.push(w) });
+      checks.push({ what: "a digest open whose label doesn't land opens unlabeled and warns `digest label unavailable`", ok: out?.op === "opened" && gh.calls.join(",") === "label,open 90 watchdog: daily digest" && JSON.stringify(warned) === JSON.stringify(["digest label unavailable"]), note: `${gh.calls.join(", ")}; ${JSON.stringify(warned)}` });
+    }
+    const reopened = await tick([digestIssue(61, "2026-11-27T15:20:00.000Z")]);
+    checks.push({
+      what: "a reopened one is edited, its window cut to 7 days",
+      ok: reopened.out?.op === "edited" && reopened.out.issue === 61 && reopened.out.from === "2026-11-29T15:20:00.000Z" && reopened.out.to === T7 && reopened.reads === CRON_ROUTES.length,
+      note: JSON.stringify(reopened.out),
+    });
+  }
+
+  // Each counted kind on planted rows, the golden copy and the text.
+  {
+    const { read, out } = await kindsDigest(v);
+    const d = out.digest;
+    if (isHere) c7Seen.golden = out.body === GOLDEN_BODY;
+    checks.push({ what: "the kinds fixture's body equals its golden copy, footer included", ok: out.body === GOLDEN_BODY, note: out.body === GOLDEN_BODY ? `${out.body.length} characters` : d.split("\n").filter((l, k) => l !== GOLDEN_DIGEST.split("\n")[k]).slice(0, 3).join(" | ") });
+    checks.push({ what: "a failing row an open incident holds is listed once, as the incident", ok: lineOf(d, `\`${P7.amendments}\` failed its last run`) != null && d.split(`\`${P7.amendments}\``).length === 2, note: `${d.split(`\`${P7.amendments}\``).length - 1} mentions` });
+    const sumRows = read.get(P7.summarize)!;
+    const late = sumRows.find((r) => r.started_at > T7);
+    checks.push({
+      what: "a slot whose row started 46 s in, and the slot at `to` whose row started 30 s after it (read past `to`), aren't missed; Dec 6 03:00 UTC is",
+      ok: lineOf(d, `\`${P7.summarize}\``) === `- \`${P7.summarize}\` has no run for 1 of its 144 slots, at Dec 5, 8:00 PM MT.` && late?.started_at === "2026-12-06T15:20:30.000Z",
+      note: `${lineOf(d, `\`${P7.summarize}\``) ?? "no line"}; the row past to ${late?.started_at ?? "none"}`,
+    });
+    checks.push({ what: "a route's slots before its first row in the read don't count", ok: !d.includes(`\`${P7.kalshi}\``), note: lineOf(d, `\`${P7.kalshi}\``) ?? "no kalshi line" });
+    checks.push({
+      what: "a warning on 7 of 14 earlier success rows stands, one on 6 of 14 is known, one on none is new",
+      ok:
+        lineOf(d, `\`${P7.lda}\` warns on most runs, 1 of 1 here and 7 of 14`) != null &&
+        lineOf(d, `\`${P7.lda}\` warned on its one run, and on 6 of 14`) != null &&
+        d.split("<details>")[0]!.includes(`- \`${P7.lda}\` warned on its one run, with \`lda gaps: 1 inserted`),
+      note: d.split("\n").filter((l) => l.includes(P7.lda)).join(" | "),
+    });
+    checks.push({ what: "a slow route at exactly twice the baseline and half the limit counts", ok: d.split("<details>")[0]!.includes(`- \`${P7.billRosters}\` took a median 145 s over 8 runs`), note: lineOf(d, `\`${P7.billRosters}\``) ?? "no line" });
+    checks.push({ what: "a hair under twice and a hair under half don't", ok: !d.includes(`\`${P7.sync}\``) && !d.includes(`\`${P7.generalBallot}\``), note: [lineOf(d, `\`${P7.sync}\``), lineOf(d, `\`${P7.generalBallot}\``)].join(" | ") });
+    checks.push({ what: "a slow route on 4 earlier rows doesn't", ok: !d.includes(`\`${P7.ratingHistory}\``), note: lineOf(d, `\`${P7.ratingHistory}\``) ?? "no line" });
+    checks.push({
+      what: "a route slow for a second day sits under the fold as `still takes`",
+      ok: d.split("<details>")[1]?.includes(`- \`${P7.meetings}\` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.`) === true && !d.split("<details>")[0]!.includes(P7.meetings),
+      note: lineOf(d, `\`${P7.meetings}\``) ?? "no line",
+    });
+    checks.push({ what: "the fake CRON_SECRET and WATCHDOG_GITHUB_TOKEN values come out redacted", ok: !out.body.includes(FAKE_CRON_SECRET) && !out.body.includes(FAKE_TOKEN) && out.body.includes("[REDACTED:CRON_SECRET]") && out.body.includes("[REDACTED:WATCHDOG_GITHUB_TOKEN]") });
+    checks.push({
+      what: "`@someone` and a backtick sit inert in one code span, and the pipe there is unescaped",
+      ok: !outsideSpans(out.body).includes("@") && out.body.includes("`planted @someone 'tick' | pipe`") && !out.body.includes("\\|"),
+      note: lineOf(d, `\`${P7.nominations}\``) ?? "no line",
+    });
+    const above = d.split("<details>")[0]!.split("\n").filter((l) => l.startsWith("- "));
+    checks.push({ what: "the marker's `items` equals the bullets above the fold", ok: parseDigestMarker(d)?.items === above.length && above.length === out.counts.items, note: `marker ${parseDigestMarker(d)?.items}, bullets ${above.length}, counts ${JSON.stringify(out.counts)}` });
+  }
+
+  // Every sentence of § 1.F, each on its own input (no store).
+  {
+    rowId = 500;
+    const compose = (rows: Record<string, RunRow[]>, incidents: DigestIncident[] = []) =>
+      v.compose({ routes: CRON_ROUTES, rowsByPath: new Map(Object.entries(rows)), incidents, from: F7, to: T7 }, v.rules).digest;
+    const quiet = compose({});
+    checks.push({
+      what: "a quiet morning: the headline alone",
+      ok: quiet === `<!-- watchdog-digest through=2026-12-06T15:20Z items=0 -->\n\nNothing to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 0 runs.\n\n<!-- /watchdog-digest -->`,
+      note: JSON.stringify(quiet),
+    });
+    const c3 = [r7("2026-12-06T12:05:00", "error", 1_000, "boom 3"), r7("2026-12-06T06:05:00", "orphaned", 1_000, "reaped by wrapCronRoute"), r7("2026-12-06T00:05:00", "error", 1_000, "boom 1")];
+    const t2 = [r7("2026-12-06T12:05:00", "timeout", 290_054, "cron soft timeout after 290054ms"), r7("2026-12-06T06:05:00", "timeout", 290_051, "cron soft timeout after 290051ms")];
+    const am1 = r7(ROW_AM, "error", 15_000, "planted");
+    const inc = (route: string, kind: WatchdogKind, rows: RunRow[], issue: number | null, since?: string | null): DigestIncident => ({ route, kind, since: since === undefined ? rows[rows.length - 1]!.started_at : since, rows, issue, mutedBy: null });
+    const sentences: [string, string, string][] = [
+      ["failing for K runs", compose({}, [inc(P7.committees, "failing", c3, 9)]), `\`${P7.committees}\` has failed its last 3 runs, since Dec 5, 5:05 PM MT (#9). Row ${c3[0]!.id}, the newest, reads \`boom 3\`.`],
+      ["timing out for K runs", compose({}, [inc(P7.committees, "timing-out", t2, 9)]), `\`${P7.committees}\` has timed out on its last 2 runs, since Dec 5, 11:05 PM MT (#9). Row ${t2[0]!.id}, the newest, reads \`cron soft timeout after 290054ms\`.`],
+      ["stale, with its last success or timeout", compose({}, [inc(P7.news, "stale", [], 9, "2026-12-05T13:00:20.000Z")]), `\`${P7.news}\` is stale, its last success or timeout at Dec 5, 6:00 AM MT (#9).`],
+      ["stale, never alive, with no issue (no parenthesis)", compose({}, [inc(P7.news, "stale", [], null, null)]), `\`${P7.news}\` has no success or timeout on record.`],
+      ["failing once, with no issue (no parenthesis)", compose({}, [inc(P7.amendments, "failing", [am1], null)]), `\`${P7.amendments}\` failed its last run, at Dec 6, 12:00 AM MT. Row ${am1.id}, the newest, reads \`planted\`.`],
+    ];
+    const sv = r7("2026-12-06T10:00:00", "timeout", 55_049, "cron soft timeout after 55049ms");
+    sentences.push(["a route with one run in the window, timed out", compose({ [P7.syncVotes]: [r7("2026-12-05T10:00:00"), sv] }), `\`${P7.syncVotes}\` timed out on its one run, row ${sv.id} at Dec 6, 3:00 AM MT, its newest run. It reads \`cron soft timeout after 55049ms\`.`]);
+    const mixed = [r7("2026-12-05T18:05:00"), r7("2026-12-06T00:05:00", "error", 1_000, "boom"), r7("2026-12-06T06:05:00", "timeout", 290_000, "cron soft timeout after 290000ms"), r7("2026-12-06T12:05:00"), r7("2026-12-06T18:05:00", "error", 1_000, "later")];
+    sentences.push(["mixed failures", compose({ [P7.committees]: [r7("2026-12-05T12:05:00"), mixed[0]!, mixed[1]!, mixed[3]!, mixed[2]!, mixed[4]!].sort((a, b) => (a.started_at < b.started_at ? -1 : 1)) }), `\`${P7.committees}\` failed or timed out on 2 of its 4 runs, the newest row ${mixed[2]!.id} at Dec 5, 11:05 PM MT, and its next run succeeded. It reads \`cron soft timeout after 290000ms\`.`]);
+    const lone = [r7("2026-12-05T18:05:00"), r7("2026-12-06T00:05:00"), r7("2026-12-06T06:05:00"), r7("2026-12-06T12:05:00", "error", 1_000, "boom"), r7("2026-12-06T18:05:00", "error", 1_000, "past the window")];
+    sentences.push(["one failed run of several, its next run past the window a failure (neither ending)", compose({ [P7.committees]: lone }), `\`${P7.committees}\` failed 1 of its 4 runs, row ${lone[3]!.id} at Dec 6, 5:05 AM MT. It reads \`boom\`.`]);
+    const kal = ["2026-12-05T14:15:00", "2026-12-05T16:15:00", "2026-12-05T18:15:00", "2026-12-05T22:15:00", "2026-12-06T00:15:00", "2026-12-06T04:15:00", "2026-12-06T06:15:00", "2026-12-06T08:15:00", "2026-12-06T10:15:00", "2026-12-06T12:15:00"].map((t) => r7(t));
+    sentences.push(["K missed slots", compose({ [P7.kalshi]: kal }), `\`${P7.kalshi}\` has no run for 3 of its 12 slots, the first at Dec 5, 1:15 PM MT and the last at Dec 6, 7:15 AM MT.`]);
+    sentences.push(["one slot, missed", compose({ [P7.raceChallengers]: [r7("2026-12-04T12:30:00"), r7("2026-12-05T12:30:00")] }), `\`${P7.raceChallengers}\` has no run for its one slot, at Dec 6, 5:30 AM MT.`]);
+    const warn = [r7("2026-12-05T18:05:00", "success", 10_000, "committees list step failed: boom"), r7("2026-12-06T00:05:00"), r7("2026-12-06T06:05:00"), r7("2026-12-06T12:05:00")];
+    sentences.push(["a warning on 1 of several runs", compose({ [P7.committees]: warn }), `\`${P7.committees}\` warned on 1 of its 4 runs, with \`committees list step failed: boom\`.`]);
+    for (const [what, digest, want] of sentences) checks.push({ what: `§ 1.F's sentence: ${what}`, ok: digest.split("\n").includes(`- ${want}`), note: digest.split("\n").filter((l) => l.startsWith("- ")).join(" | ") || "no bullet" });
+    const one = compose({ [P7.committees]: warn });
+    checks.push({ what: "one thing reads singular, across N runs", ok: one.includes("\n1 thing to report from ") && one.includes("\n### 1 warning is new\n"), note: one.split("\n")[2] ?? "" });
+    // The headings in the plural: two of each counted kind.
+    const two = compose(
+      {
+        [P7.committees]: lone,
+        [P7.kalshi]: kal,
+        [P7.raceChallengers]: [r7("2026-12-04T12:30:00"), r7("2026-12-05T12:30:00")],
+        [P7.news]: [r7("2026-12-06T15:00:00", "success", 1_000, "alpha: one; bravo: two")],
+        [P7.syncVotes]: [r7("2026-12-05T10:00:00"), r7("2026-12-06T10:00:00", "error", 1_000, "boom")],
+      },
+      [inc(P7.amendments, "failing", [am1], 4), inc(P7.nominations, "failing", [r7(ROW_NOM, "error", 1_000, "x")], 5)],
+    );
+    checks.push({
+      what: "the headings count and agree in the plural",
+      ok: ["### 2 incidents are open", "### 2 routes had a run fail or time out", "### 2 routes missed a slot", "### 2 warnings are new"].every((h) => two.includes(`\n${h}\n`)),
+      note: two.split("\n").filter((l) => l.startsWith("### ")).join(" | "),
+    });
+    const slow2 = v.compose(
+      {
+        routes: CRON_ROUTES,
+        rowsByPath: new Map([P7.billRosters, P7.sync].map((p) => [p, [...Array.from({ length: 10 }, (_, k) => r7(iso(F7ms - (k + 2) * DAY).slice(0, 19), "success", 100_000)), r7("2026-12-06T03:40:00", "success", 250_000)]])),
+        incidents: [],
+        from: F7,
+        to: T7,
+      },
+      v.rules,
+    ).digest;
+    checks.push({ what: "two slow routes read `2 routes take twice as long as they did`", ok: slow2.includes("\n### 2 routes take twice as long as they did\n"), note: slow2.split("\n").filter((l) => l.startsWith("### ")).join(" | ") });
+    // A list stops at 20 bullets.
+    const names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform"];
+    const many = compose({ [P7.committees]: [r7("2026-12-06T06:05:00", "success", 1_000, names.map((n) => `${n}: x`).join("; ")), r7("2026-12-06T12:05:00")] });
+    const bullets = many.split("\n").filter((l) => l.startsWith("- "));
+    const more = bullets.filter((l) => /^- and \d+ more$/.test(l));
+    checks.push({
+      what: "a list stops at 20 bullets and ends on `- and 1 more` for the 21st, and `items` still counts 21",
+      ok: bullets.length === 21 && more.length === 1 && bullets[20] === "- and 1 more" && parseDigestMarker(many)?.items === 21,
+      note: `${bullets.length} bullets, last ${JSON.stringify(bullets.at(-1))}, items ${parseDigestMarker(many)?.items}`,
+    });
+    checks.push({ what: "a warning's name drops its digits and stops at its first colon", ok: warningName("tail 119: HTTP 500 after 3.3 s") === "tail #" && warningName("meetings walk stopped at the deadline with 1 owed events not reached") === "meetings walk stopped at the deadline with # owed events not reached" });
+
+    // The review's edges. The window is open at `from` and closed at `to` for slots, and the grace is 5 minutes:
+    // summarize with no row for the slot at `from` (outside), a row 4:59 after Dec 6 01:00 (in time), a row 5:00
+    // after Dec 6 02:00 (late, so missed), and the slot at `to` answered 30 s after it.
+    const sum: RunRow[] = [r7("2026-12-05T14:20:00")];
+    for (let s = F7ms + 10 * MIN; s <= T7ms; s += 10 * MIN) {
+      const at = iso(s).slice(0, 19);
+      if (s === at7("2026-12-06T01:00:00")) sum.push({ ...r7(at), started_at: iso(s + 299_000) });
+      else if (s === at7("2026-12-06T02:00:00")) sum.push({ ...r7(at), started_at: iso(s + 300_000) });
+      else if (s === T7ms) sum.push({ ...r7(at), started_at: iso(s + 30_000) });
+      else sum.push(r7(at));
+    }
+    const edges = compose({ [P7.summarize]: sum });
+    checks.push({
+      what: "slots: the one at `from` is outside the window, the one at `to` inside, a row 4:59 after its slot is in time and one 5:00 after isn't",
+      ok: edges.split("\n").includes(`- \`${P7.summarize}\` has no run for 1 of its 144 slots, at Dec 5, 7:00 PM MT.`),
+      note: edges.split("\n").filter((l) => l.startsWith("- ")).join(" | ") || "no bullet",
+    });
+    // Exactly 5 earlier rows suffice for a baseline (the golden's 4 don't).
+    const five = compose({ [P7.ratingHistory]: [...["01", "02", "03", "04", "05"].map((d) => r7(`2026-12-${d}T15:00:00`, "success", 10_000)), r7("2026-12-06T15:00:00", "success", 50_000)] });
+    checks.push({ what: "a baseline of exactly 5 earlier success rows counts", ok: five.split("\n").includes(`- \`${P7.ratingHistory}\` took a median 50 s over 1 run, against a two-week median of 10 s and a limit of 55 s.`), note: lineOf(five, `\`${P7.ratingHistory}\``) ?? "no line" });
+    // Seconds under 10 print with one decimal.
+    const tenths = compose({ [P7.news]: [...Array.from({ length: 6 }, (_, k) => r7(iso(F7ms - (k + 2) * DAY).slice(0, 19), "success", 8_400)), r7("2026-12-06T15:00:00", "success", 30_000)] });
+    checks.push({
+      what: "seconds under 10 print with one decimal, the rest whole",
+      ok: tenths.split("\n").includes(`- \`${P7.news}\` took a median 30 s over 1 run, against a two-week median of 8.4 s and a limit of 55 s.`) && seconds(9_940) === "9.9" && seconds(9_960) === "10" && seconds(248_300) === "248",
+      note: lineOf(tenths, `\`${P7.news}\` took`) ?? "no line",
+    });
+    // An orphaned row is a failure.
+    const orph = [r7("2026-12-05T18:05:00"), r7("2026-12-06T00:05:00", "orphaned", 300_000, "reaped by wrapCronRoute"), r7("2026-12-06T06:05:00"), r7("2026-12-06T12:05:00")];
+    const orphLine = compose({ [P7.committees]: orph });
+    checks.push({ what: "an `orphaned` row reads as a failed run", ok: orphLine.split("\n").includes(`- \`${P7.committees}\` failed 1 of its 4 runs, row ${orph[1]!.id} at Dec 5, 5:05 PM MT, and its next run succeeded. It reads \`reaped by wrapCronRoute\`.`), note: lineOf(orphLine, `\`${P7.committees}\``) ?? "no line" });
+    // A route's warnings run in the order its newest rows name them, each with its newest text.
+    const order = compose({ [P7.committees]: [r7("2026-12-05T18:05:00", "success", 10_000, "bravo: old text; alpha: a"), r7("2026-12-06T00:05:00"), r7("2026-12-06T06:05:00", "success", 10_000, "alpha: b"), r7("2026-12-06T12:05:00")] });
+    const ws = order.split("\n").filter((l) => l.startsWith(`- \`${P7.committees}\` warned`));
+    checks.push({
+      what: "a route's warnings run in the order its newest rows name them, each with its newest text",
+      ok: JSON.stringify(ws) === JSON.stringify([`- \`${P7.committees}\` warned on 2 of its 4 runs, with \`alpha: b\`.`, `- \`${P7.committees}\` warned on 1 of its 4 runs, with \`bravo: old text\`.`]),
+      note: ws.join(" | ") || "no line",
+    });
+  }
+
+  // incidentsOf: the open issue in the listing, the one the run opened, and the mute.
+  {
+    const cond = (r: string, kind: WatchdogKind): Condition => ({ route: r, kind, since: iso(T0), rows: [], threshold: 1 });
+    const got = incidentsOf(
+      [cond(P7.amendments, "failing"), cond(P7.nominations, "failing"), cond(P7.committees, "timing-out")],
+      [{ number: 4, state: "open", body: marker(P7.amendments, "failing"), author_association: "OWNER" }],
+      [{ route: P7.committees, kind: "timing-out", issue: 7 }],
+      [{ op: "open", route: P7.nominations, kind: "failing", issue: 12 }],
+    );
+    checks.push({ what: "incidentsOf names the open issue, the one the run opened and the mute", ok: JSON.stringify(got.map((i) => [i.issue, i.mutedBy])) === JSON.stringify([[4, null], [12, null], [null, 7]]), note: JSON.stringify(got.map((i) => [i.route, i.issue, i.mutedBy])) });
+  }
+
+  // The run, on a recording client: the watchdog route's own composition of watchdogRun and digestTick.
+  {
+    const now = Date.now();
+    const sources = (db: Store, gh: DigestRecorder): FleetSources => ({
+      db,
+      routes: CRON_ROUTES,
+      health: async () => ({ routes: [...entriesFor().values()] }),
+      gh,
+      digest: (ctx) => digestTick({ ...ctx, db, routes: CRON_ROUTES, writer: ctx.write ? gh : null }),
+    });
+    const seeds: Seed[] = [{ route: NOMINATIONS.path, status: "error", at: now - HOUR, err: "planted nominations failure" }];
+    const counted = async (s: Seed[]) => {
+      const db = await store(s);
+      const log = { reads: 0 };
+      return { db: through(db, (st) => (isDigestRead(st) && log.reads++, st)), log };
+    };
+    const twoDays = iso(Math.floor((now - 2 * DAY) / MIN) * MIN);
+    {
+      const { db, log } = await counted(seeds);
+      const gh = new DigestRecorder([digestIssue(80, twoDays)]);
+      let hooked = 0;
+      const r = await v.run(sources(db, gh), 999, { onReconciled: () => void hooked++ });
+      const p = r.payload as WatchdogPayload;
+      if (isHere && gh.calls.includes("edit 80")) c7Seen.editLogged++;
+      checks.push({
+        what: "a due run's digest write comes last, after the reconcile's label and open, and names the issue the run opened",
+        ok: gh.calls.at(-1) === "edit 80" && gh.calls.indexOf("open 90 watchdog: /api/cron/nominations failing [watchdog]") >= 0 && gh.calls.indexOf("open 90 watchdog: /api/cron/nominations failing [watchdog]") < gh.calls.indexOf("edit 80") && p.digest?.op === "edited" && (gh.bodies.get(80) ?? "").includes("(#90)") && hooked === 1 && log.reads === CRON_ROUTES.length,
+        note: `${gh.calls.join(", ")}; digest ${JSON.stringify(p.digest)}`,
+      });
+    }
+    {
+      // A digest open whose label doesn't land, through the run: the warning joins the run's chronicErr.
+      const { db } = await counted([]);
+      const gh = new DigestRecorder([], []);
+      gh.ensureLabel = async () => (gh.calls.push("label"), false);
+      const r = await v.run(sources(db, gh), 999);
+      const p = r.payload as WatchdogPayload;
+      checks.push({ what: "the digest's label miss joins the run's chronicErr", ok: p.digest?.op === "opened" && r.chronicErr === "digest label unavailable", note: `${JSON.stringify(r.chronicErr)}; ${gh.calls.join(", ")}` });
+    }
+    {
+      // Corey closed nominations' issue as not planned after the incident began: the run mutes it, and the
+      // digest lists it under the fold, out of the count.
+      const { db } = await counted(seeds);
+      const gh = new DigestRecorder([digestIssue(80, twoDays)], [{ number: 70, state: "closed", state_reason: "not_planned", closed_at: iso(now - 30 * MIN), body: marker(NOMINATIONS.path, "failing"), author_association: "OWNER" }]);
+      const r = await v.run(sources(db, gh), 999);
+      const p = r.payload as WatchdogPayload;
+      const body = gh.bodies.get(80) ?? "";
+      checks.push({
+        what: "an incident the run mutes reaches the digest under the fold, muted by its issue, and out of the count",
+        ok: p.muted.length === 1 && p.digest?.op === "edited" && p.digest.open === 0 && (body.split("<details>")[1] ?? "").includes(`\`${NOMINATIONS.path}\` failed its last run, at `) && body.includes(", muted by #70.") && !body.split("<details>")[0]!.includes(NOMINATIONS.path),
+        note: `muted ${JSON.stringify(p.muted)}; digest ${JSON.stringify(p.digest)}`,
+      });
+    }
+    {
+      const { db, log } = await counted(seeds);
+      const gh = new DigestRecorder([digestIssue(80, iso(Math.floor((now - 5 * MIN) / MIN) * MIN))]);
+      const r = await v.run(sources(db, gh), 999);
+      checks.push({ what: "a run that isn't due makes no digest read and adds no `digest`", ok: log.reads === 0 && !("digest" in r.payload) && !gh.calls.some((c) => c.startsWith("edit")), note: `reads ${log.reads}; ${gh.calls.join(", ")}` });
+    }
+    {
+      const { db, log } = await counted([{ route: WATCHDOG_PATH, status: "success", at: now - 30_000 }, { route: WATCHDOG_PATH, status: "running", at: now }]);
+      const gh = new DigestRecorder([digestIssue(80, twoDays)]);
+      const r = await v.run(sources(db, gh), 2);
+      checks.push({ what: "a yielded run makes no digest read and no GitHub call", ok: "yielded" in r.payload && log.reads === 0 && gh.calls.length === 0, note: `reads ${log.reads}; calls ${gh.calls.join(",") || "none"}` });
+    }
+    {
+      // The real client on a fetch that answers by request: the listing holds #80, the open is #91, and
+      // every PATCH answers 502.
+      const { db } = await counted(seeds);
+      const calls: string[] = [];
+      const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = new URL(String(url));
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${u.pathname}${u.search.includes("state=open") ? "?open" : u.search.includes("state=closed") ? "?closed" : ""}`);
+        const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+        if (method === "GET" && u.search.includes("state=open")) return json(200, [digestIssue(80, twoDays)]);
+        if (method === "GET" && u.pathname.endsWith("/issues")) return json(200, []);
+        if (method === "GET") return json(200, { name: "watchdog" });
+        if (method === "POST") return json(201, { number: 91 });
+        return json(502, { message: "stub 502" });
+      }) as typeof fetch;
+      const gh = createGitHubClient({ env: env(), fetchImpl, retryDelayMs: 10 });
+      let hooked = 0;
+      let err = "";
+      try {
+        await v.run({ db, routes: CRON_ROUTES, health: async () => ({ routes: [...entriesFor().values()] }), gh, digest: (ctx) => digestTick({ ...ctx, db, routes: CRON_ROUTES, writer: ctx.write ? gh : null }) }, 999, { onReconciled: () => void hooked++ });
+      } catch (e) {
+        err = (e as Error).message;
+      }
+      const patches = calls.filter((c) => c.startsWith("PATCH"));
+      checks.push({
+        what: "a PATCH that answers 502 twice throws its path and status, after the reconcile's open and its log line",
+        ok: err === "GitHub PATCH /repos/CSU-J3/cbt/issues/80 answered 502" && patches.length === 2 && calls.indexOf("POST /repos/CSU-J3/cbt/issues") >= 0 && calls.indexOf("POST /repos/CSU-J3/cbt/issues") < calls.indexOf(patches[0]!) && hooked === 1 && !err.includes(FAKE_TOKEN),
+        note: `${JSON.stringify(err)}; ${calls.join(", ")}; hook ${hooked}`,
+      });
+    }
+    {
+      const { db } = await counted(seeds);
+      const gh = new DigestRecorder([digestIssue(80, twoDays)]);
+      const p = await watchdogDry(sources(db, gh));
+      const d = p.digest;
+      checks.push({
+        what: "?dry=1 writes nothing and answers the digest with its body",
+        ok: gh.calls.join(",") === "list open,list closed" && d?.op === "dry" && d.due && d.issue === 80 && /^<!-- watchdog-digest through=/.test(d.body) && p.dry === true,
+        note: `${gh.calls.join(",")}; ${JSON.stringify(d?.op === "dry" ? { ...d, body: `${d.body.length} characters` } : d)}`,
+      });
+    }
+  }
+
+  // The warnings: the wrapper's join and the digest's split.
+  {
+    const ws = ["alpha: a; b", "bravo: c", "charlie: d; e; f"];
+    const stored = v.chronic(ws);
+    const back = warningsOf(stored);
+    checks.push({ what: "an array with `; ` inside a warning comes back as the same warnings after the wrapper's join and the digest's split", ok: JSON.stringify(back) === JSON.stringify(ws.map((w) => w.split("; ").join(", "))), note: `${JSON.stringify(stored)} -> ${JSON.stringify(back)}` });
+    checks.push({ what: "an empty array stores null, and a string is stored as it comes", ok: v.chronic([]) === undefined && v.chronic("x; y") === "x; y" && v.chronic(undefined) === undefined });
+    checks.push({ what: "the digest's separator and default soft timeout are lib/cron-log.ts's", ok: DIGEST_WARNING_SEPARATOR === CRON_LOG_SEPARATOR && DIGEST_DEFAULT_SOFT_TIMEOUT_MS === CRON_LOG_DEFAULT, note: `${JSON.stringify(DIGEST_WARNING_SEPARATOR)} ${JSON.stringify(CRON_LOG_SEPARATOR)}; ${DIGEST_DEFAULT_SOFT_TIMEOUT_MS} ${CRON_LOG_DEFAULT}` });
+    const files = routeFiles();
+    const joins = files.flatMap((f) => chronicJoinFindings(f, readFileSync(f, "utf8")));
+    checks.push({ what: `no route file joins a chronicErr on \`; \` or a pipe (${files.length} files)`, ok: files.length >= 19 && joins.length === 0, note: joins.join("; ") || `${files.length} route files` });
+    const timeouts = softTimeoutProblems(CRON_ROUTES);
+    checks.push({ what: "each softTimeoutMs in the registry equals its route file's", ok: timeouts.length === 0, note: timeouts.join("; ") || `${CRON_ROUTES.filter((r) => r.softTimeoutMs != null).length} set, the rest ${CRON_LOG_DEFAULT}` });
+  }
+
+  // The script, scripts/watchdog-digest.mjs.
+  {
+    const b6 = digestBody("2026-12-06T15:20Z", 6);
+    const comment6 = "@CSU-J3, 6 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 249 runs.";
+    const want = (d: DigestDecision, body: string) => d.act === "comment" && d.body === body && d.owner === "CSU-J3" && d.repo === "cbt" && d.number === 8;
+    const opened = ["OWNER", "MEMBER", "COLLABORATOR"].map((a) => v.decide(digestEvent("opened", b6, { association: a })));
+    checks.push({ what: "an opened digest by OWNER, MEMBER or COLLABORATOR gets the mention and the text between the markers", ok: opened.every((d) => want(d, comment6)), note: JSON.stringify(opened[0]) });
+    const quiet = v.decide(digestEvent("opened", digestBody("2026-12-06T15:20Z", 0, "Nothing to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 249 runs.")));
+    checks.push({ what: "the first digest gets the comment with nothing to report, its first letter in lower case", ok: want(quiet, "@CSU-J3, nothing to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 249 runs."), note: JSON.stringify(quiet) });
+    const other = v.decide(digestEvent("edited", b6, { from: digestBody("2026-12-05T15:20Z", 2) }));
+    const unmarked = v.decide(digestEvent("edited", b6, { from: "an old body" }));
+    checks.push({ what: "an edit from another `through`, or from no marker, with something to report gets the comment", ok: want(other, comment6) && want(unmarked, comment6), note: `${JSON.stringify(other)} | ${JSON.stringify(unmarked)}` });
+    const skip = (d: DigestDecision, reason: string) => d.act === "skip" && d.reason === reason;
+    const skips: [string, DigestDecision, string][] = [
+      ["the same digest", v.decide(digestEvent("edited", b6, { from: digestBody("2026-12-06T15:20Z", 5) })), "the same digest"],
+      ["an edit with no body change", v.decide(digestEvent("edited", b6)), "the body didn't change"],
+      ["a quiet morning's edit", v.decide(digestEvent("edited", digestBody("2026-12-06T15:20Z", 0), { from: digestBody("2026-12-05T15:20Z", 2) })), "nothing to report"],
+      ["labeled", v.decide(digestEvent("labeled", b6)), "not opened or edited (labeled)"],
+      ["reopened", v.decide(digestEvent("reopened", b6)), "not opened or edited (reopened)"],
+      ["closed", v.decide(digestEvent("closed", b6)), "not opened or edited (closed)"],
+      ["a pull request", v.decide(digestEvent("opened", b6, { pr: true })), "a pull request"],
+      ["the marker on the second line", v.decide(digestEvent("opened", `note\n${b6}`)), "no digest marker on the first line"],
+      ["an incident's marker", v.decide(digestEvent("opened", `${marker(P7.amendments, "failing")}\n\nx`)), "no digest marker on the first line"],
+      ["a marker on a day that doesn't exist", v.decide(digestEvent("opened", digestBody("2026-13-06T15:20Z", 6))), "no digest marker on the first line"],
+      ...["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN"].map((a): [string, DigestDecision, string] => [`author ${a}`, v.decide(digestEvent("opened", b6, { association: a })), `author ${a}`]),
+      ["a missing association", v.decide(digestEvent("opened", b6, { association: null })), "author missing"],
+      ["author NONE on an edit", v.decide(digestEvent("edited", b6, { association: "NONE", from: digestBody("2026-12-05T15:20Z", 2) })), "author NONE"],
+    ];
+    const badSkips = skips.filter(([, d, reason]) => !skip(d, reason));
+    checks.push({ what: `every other event skips with its reason (${skips.length} events)`, ok: badSkips.length === 0, note: badSkips.map(([w, d]) => `${w}: ${JSON.stringify(d)}`).join(" | ") || `${skips.length} skips` });
+    const fails: [string, DigestDecision, string][] = [
+      ["no issue", v.decide(digestEvent("opened", b6, { noIssue: true })), "the event holds no issue"],
+      ["a bad owner", v.decide(digestEvent("opened", b6, { owner: "CSU J3" })), "the event's repository owner isn't a GitHub login"],
+      ["a bad repo", v.decide(digestEvent("opened", b6, { repo: "cbt/x" })), "the event's repository name isn't a GitHub repository name"],
+      ["issue 0", v.decide(digestEvent("opened", b6, { number: 0 })), "the event's issue number isn't a positive integer"],
+      ["issue 1.5", v.decide(digestEvent("opened", b6, { number: 1.5 })), "the event's issue number isn't a positive integer"],
+      ["no closing marker", v.decide(digestEvent("opened", b6.replace("<!-- /watchdog-digest -->", ""))), "the body holds no closing marker on a line of its own"],
+      ["a closing marker inside a line", v.decide(digestEvent("opened", b6.replace("<!-- /watchdog-digest -->", "x <!-- /watchdog-digest -->"))), "the body holds no closing marker on a line of its own"],
+    ];
+    const badFails = fails.filter(([, d, why]) => !(d.act === "fail" && d.why === why));
+    checks.push({ what: `a payload that doesn't read as GitHub's, or a body with no closing marker, fails (${fails.length} events)`, ok: badFails.length === 0, note: badFails.map(([w, d]) => `${w}: ${JSON.stringify(d)}`).join(" | ") || `${fails.length} fails` });
+    const golden = v.decide(digestEvent("opened", GOLDEN_BODY));
+    const gBody = golden.act === "comment" ? golden.body : "";
+    checks.push({
+      what: "the golden digest's comment holds one `@` outside its code spans, the owner's at index 0, and no marker or footer",
+      ok: gBody.startsWith("@CSU-J3, 5 things to report") && outsideSpans(gBody).split("@").length === 2 && outsideSpans(gBody).indexOf("@") === 0 && !gBody.includes("<!--") && !gBody.includes("rewrites this issue"),
+      note: `${gBody.length} characters`,
+    });
+  }
+
+  // The script as the entry point, on a stub on 127.0.0.1 (the tree's only: a mutant here is in-process).
+  if (isHere) {
+    checks.push({
+      what: "importing the digest script ran no main(): it printed nothing and left process.exitCode as it was",
+      ok: digestImport.printed.length === 0 && digestImport.exitAfter === digestImport.exitBefore,
+      note: `printed ${digestImport.printed.length} lines`,
+    });
+    mkdirSync(".cache", { recursive: true });
+    const dir = mkdtempSync(".cache/check-watchdog-850-");
+    const runDigest = (event: DigestEvent | null, apiUrl: string, file: string, token = true): Promise<{ code: number | null; out: string; err: string }> => {
+      if (event) writeFileSync(file, JSON.stringify(event));
+      return new Promise((resolve) => {
+        const e = { PATH: process.env.PATH, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}), GITHUB_EVENT_PATH: file, ...(token ? { GITHUB_TOKEN: ALERT_TOKEN } : {}), GITHUB_API_URL: apiUrl };
+        const child = spawn(process.execPath, ["scripts/watchdog-digest.mjs"], { env: e as unknown as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (c: Buffer) => (out += c.toString("utf8")));
+        child.stderr.on("data", (c: Buffer) => (err += c.toString("utf8")));
+        const kill = setTimeout(() => child.kill(), 20_000);
+        child.on("close", (code) => {
+          clearTimeout(kill);
+          resolve({ code, out: out.trim(), err: err.trim() });
+        });
+      });
+    };
+    try {
+      const entry = async (event: DigestEvent | null, statuses: number[], name: string, token = true) => {
+        const stub = await alertStub(statuses);
+        const r = await runDigest(event, stub.url, `${dir}/${name}.json`, token);
+        await stub.close();
+        if (r.out) c7Seen.entryPrinted++;
+        return { r, hits: stub.hits };
+      };
+      const edit = digestEvent("edited", digestBody("2026-12-06T15:20Z", 6), { from: digestBody("2026-12-05T15:20Z", 2) });
+      {
+        const { r, hits } = await entry(edit, [201], "edit");
+        c7Seen.stubPosts += hits.length;
+        checks.push({
+          what: "an edit with something to report prints its mention line and exits 0, one POST on the stub carrying the comment",
+          ok:
+            r.code === 0 && r.out === "watchdog-digest: mentioned CSU-J3 on #8 (6 items through 2026-12-06T15:20Z)" && hits.length === 1 && hits[0]?.method === "POST" &&
+            hits[0].url === "/repos/CSU-J3/cbt/issues/8/comments" && hits[0].authorization === `Bearer ${ALERT_TOKEN}` && hits[0].body === JSON.stringify({ body: "@CSU-J3, 6 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 249 runs." }),
+          note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub`,
+        });
+      }
+      {
+        const { r, hits } = await entry(digestEvent("edited", digestBody("2026-12-06T15:20Z", 0), { from: digestBody("2026-12-05T15:20Z", 2) }), [201], "quiet");
+        checks.push({ what: "a quiet morning's edit prints its skip and exits 0, the stub silent", ok: r.code === 0 && r.out === "watchdog-digest: skip #8 (nothing to report)" && hits.length === 0, note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub` });
+      }
+      {
+        const { r, hits } = await entry(edit, [502, 502], "fail");
+        checks.push({ what: "a stub answering 502 twice exits 1 with its FAIL line", ok: r.code === 1 && r.out === "watchdog-digest: FAIL GitHub POST /repos/CSU-J3/cbt/issues/8/comments answered 502" && hits.length === 2 && !r.out.includes(ALERT_TOKEN), note: `exit ${r.code}, ${JSON.stringify(r.out)}, ${hits.length} on the stub` });
+      }
+      {
+        const { r, hits } = await entry(edit, [201], "no-token", false);
+        checks.push({ what: "with no GITHUB_TOKEN it exits 1 on its FAIL line ahead of any request", ok: r.code === 1 && r.out === "watchdog-digest: FAIL GITHUB_TOKEN is not set" && hits.length === 0, note: `${JSON.stringify(r.out)} (${hits.length} on the stub)` });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // The workflow, read with js-yaml.
+  {
+    let wf: Record<string, unknown> | null = null;
+    try {
+      wf = loadYaml(v.workflow) as Record<string, unknown> | null;
+    } catch {
+      wf = null;
+    }
+    type Step = { name?: string; uses?: string; run?: string; env?: Record<string, unknown> };
+    type Job = { if?: string; "runs-on"?: string; "timeout-minutes"?: number; steps?: Step[] };
+    const jobs = (wf?.jobs ?? {}) as Record<string, Job>;
+    const steps = Object.values(jobs).flatMap((j) => j.steps ?? []);
+    const job = jobs.digest;
+    const keys = (o: object | undefined) => Object.keys(o ?? {}).sort().join(",");
+    checks.push({ what: "the digest workflow's one trigger is `issues` with `types: [opened, edited]`", ok: JSON.stringify(wf?.on) === JSON.stringify({ issues: { types: ["opened", "edited"] } }), note: JSON.stringify(wf?.on) });
+    checks.push({ what: "its whole permissions are `contents: read` and `issues: write`", ok: JSON.stringify(wf?.permissions) === JSON.stringify({ contents: "read", issues: "write" }), note: JSON.stringify(wf?.permissions) });
+    checks.push({
+      what: "its one job, `digest`, runs only for OWNER, MEMBER and COLLABORATOR on a body that starts with the marker, with a 5-minute timeout and no permissions of its own",
+      ok: Object.keys(jobs).join(",") === "digest" && keys(job) === "if,runs-on,steps,timeout-minutes" && job?.if === DIGEST_IF && job?.["timeout-minutes"] === 5 && job?.["runs-on"] === "ubuntu-latest",
+      note: `${job?.if ?? "no if"}; keys ${keys(job)}`,
+    });
+    checks.push({
+      what: "its steps are actions/checkout@v5, then `node scripts/watchdog-digest.mjs` with GITHUB_TOKEN from github.token, and nothing else",
+      ok:
+        steps.length === 2 && keys(steps[0]) === "name,uses" && steps[0]?.uses === "actions/checkout@v5" &&
+        keys(steps[1]) === "env,name,run" && steps[1]?.run === "node scripts/watchdog-digest.mjs" && JSON.stringify(steps[1]?.env) === JSON.stringify({ GITHUB_TOKEN: "${{ github.token }}" }),
+      note: steps.map((s) => `${s.uses ?? s.run} (${keys(s)})`).join(" | "),
+    });
+    checks.push({ what: "no `run:` holds `${{`", ok: wf != null && steps.length > 0 && steps.every((s) => !(s.run ?? "").includes("${{")) });
+  }
+  return checks;
+}
+
 // ── The run ─────────────────────────────────────────────────────────────────
 async function runCase<T>(name: string, here: T, mutants: { name: string; impl: T }[], run: (v: T, isHere: boolean) => Promise<Check[]>, controls: () => Control[]) {
   const hereChecks = await run(here, true);
@@ -1964,6 +3207,8 @@ await runCase("5. the hardening", here5, mutants5, case5, () => [
     fired: entryRun.status === 1 && entryRun.stdout.trim() === "watchdog-alive: FAIL no base URL given",
   },
   { what: `the copy mutant changed a line (${c5Seen.copyChanged})`, fired: c5Seen.copyChanged > 0 },
+  { what: `the yield-clause rewrite changed the health reads (${c5Seen.yieldClause})`, fired: c5Seen.yieldClause > 0 },
+  { what: `the any-age mutant aged a self-test issue (${c5Seen.anyAge})`, fired: c5Seen.anyAge > 0 },
 ]);
 {
   // The mirrors are lib/watchdog.ts's: the three constants read the same in its source, and the tree's
@@ -1983,6 +3228,64 @@ await runCase("5. the hardening", here5, mutants5, case5, () => [
     { what: `the trust mutant rewrote an association (${c6Seen.trusted}), the self-test mutant a self-test's (${c6Seen.selftestTrusted}), the any-line mutant moved a marker (${c6Seen.movedMarker}), the every-action mutant an action (${c6Seen.action}), the title mutant a comment (${c6Seen.title})`, fired: c6Seen.trusted > 0 && c6Seen.selftestTrusted > 0 && c6Seen.movedMarker > 0 && c6Seen.action > 0 && c6Seen.title > 0 },
     { what: `the 201 mutant turned a 201 into a retry (${c6Seen.retried201})`, fired: c6Seen.retried201 > 0 },
     { what: `each workflow mutant changed the text (types ${c6Seen.wfTypes}, run ${c6Seen.wfRun}, if ${c6Seen.wfIf}, job permissions ${c6Seen.wfJobPerms})`, fired: c6Seen.wfTypes === 1 && c6Seen.wfRun === 1 && c6Seen.wfIf === 1 && c6Seen.wfJobPerms === 1 },
+  ]);
+}
+
+{
+  // The mirrors are lib/watchdog-digest.ts's and lib/cron-log.ts's: the script's marker and closing line read
+  // the same in the lib's source, its readDigestMarker reads every input here as parseDigestMarker does, and
+  // the chronicText mirror with no flag equals the tree's.
+  const lib = readFileSync("lib/watchdog-digest.ts", "utf8");
+  const libLine = /^export const DIGEST_MARKER_LINE = (\/.+\/);$/m.exec(lib)?.[1];
+  const libEnd = /^export const DIGEST_END = "(.+)";$/m.exec(lib)?.[1];
+  const MARKER_INPUTS: (string | null)[] = [
+    digestBody("2026-12-06T15:20Z", 6),
+    digestBody("2026-12-06T15:20Z", 0),
+    "<!-- watchdog-digest through=2026-12-06T15:20Z items=6 -->\r\nwindows line ends",
+    "<!-- watchdog-digest through=2026-12-06T15:20Z items=6 -->   ",
+    " <!-- watchdog-digest through=2026-12-06T15:20Z items=6 -->",
+    "<!-- watchdog-digest through=2026-13-06T15:20Z items=6 -->",
+    "<!-- watchdog-digest through=2026-02-30T15:20Z items=6 -->",
+    "<!-- watchdog-digest through=2026-12-06T24:20Z items=6 -->",
+    "<!-- watchdog-digest through=2026-12-06T15:20 items=6 -->",
+    "<!-- watchdog-digest through=2026-12-06T15:20Z items=007 -->",
+    "<!-- watchdog-digest through=2026-12-06T15:20Z items=99999999999999999999 -->",
+    "<!-- watchdog-digest through=2026-12-06T15:20Z items=-1 -->",
+    `note\n${digestBody("2026-12-06T15:20Z", 6)}`,
+    marker(AMENDMENTS.path, "failing"),
+    "",
+    null,
+  ];
+  const sameText =
+    libLine === `/${digestScript.DIGEST_MARKER_LINE.source}/` && digestScript.DIGEST_MARKER_LINE.flags === "" && DIGEST_MARKER_LINE.source === digestScript.DIGEST_MARKER_LINE.source &&
+    libEnd === digestScript.DIGEST_END;
+  const sameRead = MARKER_INPUTS.every((b) => JSON.stringify(parseDigestMarker(b)) === JSON.stringify(digestScript.readDigestMarker(b)));
+  const readsSome = MARKER_INPUTS.filter((b) => parseDigestMarker(b) != null).length;
+  const sameChronic = CHRONIC_INPUTS.every((c) => mirrorChronic(c) === chronicText(c));
+  // The route-file join reader on three plants in the shapes it must flag (HO 849's amendments line, the
+  // bill-rosters pipe, and a join one name away), and the soft-timeout reader on a registry value 10 s off.
+  const plants: [string, string][] = [
+    ["plant-a.ts", "export async function h() { const parts: string[] = []; const chronicErr = parts.length > 0 ? parts.join(\"; \") : undefined; return { payload: 1, chronicErr }; }"],
+    ["plant-b.ts", "const chronic: string[] = []; const r = { payload: 1, chronicErr: chronic.length ? chronic.join(\" | \") : undefined };"],
+    ["plant-c.ts", "const parts: string[] = []; const msg = parts.join(\"; \"); const chronicErr = msg;"],
+  ];
+  const plantsFlagged = plants.filter(([f, t]) => chronicJoinFindings(f, t).length > 0).length;
+  const timeoutPlant = softTimeoutProblems(CRON_ROUTES.map((r) => (r.path === COMMITTEES.path ? { ...r, softTimeoutMs: 280_000 } : r)));
+  const rulesChanged = mutants7.filter((m) => m.impl.rules !== DIGEST_RULES).map((m) => Object.keys(DIGEST_RULES).filter((k) => m.impl.rules[k as keyof DigestRules] !== DIGEST_RULES[k as keyof DigestRules]).length);
+  await runCase("7. the digest", here7, mutants7, case7, () => [
+    {
+      what: `the script's DIGEST_MARKER_LINE and DIGEST_END read as lib/watchdog-digest.ts's, its readDigestMarker reads all ${MARKER_INPUTS.length} inputs as parseDigestMarker (${readsSome} of them a marker), and the chronicText mirror with no flag equals the tree's on ${CHRONIC_INPUTS.length}`,
+      fired: sameText && sameRead && readsSome >= 4 && sameChronic,
+    },
+    { what: `the recording client's log held the due run's edit (${c7Seen.editLogged})`, fired: c7Seen.editLogged > 0 },
+    { what: `the stub on 127.0.0.1 logged the edit's POST (${c7Seen.stubPosts}), and the entry-point runs printed (${c7Seen.entryPrinted} of 4) where the import printed nothing (${digestImport.printed.length})`, fired: c7Seen.stubPosts === 1 && c7Seen.entryPrinted === 4 && digestImport.printed.length === 0 },
+    {
+      what: `each composition changed an input: due ${c7Seen.due}, 24 hours ${c7Seen.fixed}, trust ${c7Seen.trust}, mute ${c7Seen.mute}, rows past to ${c7Seen.upTo}, the credentials unset ${c7Seen.noRedact}, the digest ahead ${c7Seen.ahead}, every edit ${c7Seen.everyEdit}, items=0 ${c7Seen.items0}, the workflow ${c7Seen.wfStarts}`,
+      fired: [c7Seen.due, c7Seen.fixed, c7Seen.trust, c7Seen.mute, c7Seen.upTo, c7Seen.noRedact, c7Seen.ahead, c7Seen.everyEdit, c7Seen.items0].every((n) => n > 0) && c7Seen.wfStarts === 1,
+    },
+    { what: `each rules mutant changes one number of DIGEST_RULES (${rulesChanged.join(", ")})`, fired: rulesChanged.length === 3 && rulesChanged.every((n) => n === 1) },
+    { what: `the route-file join reader flags each of its ${plants.length} plants (${plantsFlagged})`, fired: plantsFlagged === plants.length },
+    { what: `the soft-timeout reader flags a registry value 10 s off (${timeoutPlant.join("; ") || "not flagged"})`, fired: timeoutPlant.length === 1 },
   ]);
 }
 
