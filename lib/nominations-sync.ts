@@ -66,6 +66,10 @@ interface ListResponse {
 // unanimous-consent agreement, 2) reads `calendar`, the stage a nomination on the
 // floor sits in; and a sequential referral's "when reported by" clause (2) no
 // longer reads `reported`.
+// HO 853: the Senate's disapproval ("Nomination disapproved by the Senate…", 2 on
+// Dec 20) reads `rejected`, a terminal outcome; the confirmed test passes by a text
+// saying a nomination was "not confirmed", which with no other reading falls to the
+// residual; and "Referred sequentially to the Committee on …" reads `referred`.
 export type NominationDisposition =
   | "confirmed"
   | "returned"
@@ -81,15 +85,19 @@ export function computeNominationDisposition(text: string | null): NominationDis
   if (!text) return "received";
   const t = text.toLowerCase();
   // terminal first
-  if (/\bconfirmed\b/.test(t)) return "confirmed";
+  // HO 853: a failed vote's "…the nomination was not confirmed…" falls through.
+  if (/(?<!not )\bconfirmed\b/.test(t)) return "confirmed";
   // HO 853: the Senate's disapproval reads `rejected`, ahead of the reconsider test,
   // so a tabled motion to reconsider the vote that disapproved one reads it too.
   if (/\bdisapproved\b|\bnomination (was )?rejected\b/.test(t)) return "rejected";
   // A motion to reconsider is only entered on a COMPLETED vote, and for a
-  // nomination that vote is a confirmation ~always (rejections get withdrawn/
-  // returned, never voted down), so tabling the reconsider = confirmation
-  // finalized. Require `reconsider` so a bare "motion to table [the nomination]"
-  // (a different, negative outcome) can't match (HO 456).
+  // nomination that vote is a confirmation ~always, so tabling the reconsider =
+  // confirmation finalized. The Senate does vote one down: on Dec 20 it disapproved
+  // 119-pn1022-24 and 119-pn1425-00 (HO 853). So a tabled reconsider whose text
+  // doesn't say how the vote went still reads `confirmed`, and one naming a
+  // disapproval reads `rejected` above first. Require `reconsider` so a bare
+  // "motion to table [the nomination]" (a different, negative outcome) can't match
+  // (HO 456).
   if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t)) return "confirmed";
   if (/returned to the president/.test(t)) return "returned";
   // HO 852: "withdrawal" too. A text naming a motion stays out: a cloture motion
@@ -102,7 +110,8 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // be sequentially referred to …" reads `referred` below.
   if (/ordered.*reported|(?<!when )reported by/.test(t)) return "reported";
   if (/hearings held/.test(t)) return "hearings";
-  if (/referred to the committee/.test(t)) return "referred";
+  // HO 853: "Referred sequentially to the Committee on …" too.
+  if (/referred (sequentially )?to the committee/.test(t)) return "referred";
   return "received"; // "received in the senate and referred" lead / anything unmatched
 }
 
