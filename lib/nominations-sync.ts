@@ -659,3 +659,87 @@ export async function hydrateNominations(opts: HydrateOptions = {}): Promise<Hyd
     remaining,
   };
 }
+
+// ---------------------------------------------------------------------------
+// HO 852: recompute the stored dispositions from the stored text. A re-run of the
+// sync reads only the delta above the frontier (HO 456, docs/oddities-archive.md:151),
+// and a DELETE + --backfill would drop every row's committee hydration too. This
+// reads id, disposition, is_military and latest_action_text of every row, any
+// congress, and lists each row whose stored disposition differs from the map's
+// reading of its stored text, grouped by stored and computed disposition and by
+// phrasing (HO 851's census phrasing, scripts/diagnostic/congress-slowdown-851.ts:549),
+// with the corpus's residual under the test above. It makes no Congress.gov call.
+// With `write`, each listed row's disposition alone is updated, in batches of 100,
+// on its stored value: update_date (the frontier), raw_json, ingested_at and the
+// hydration stay as they are. A row a nightly run moved to another disposition since
+// the read matches nothing and counts as skipped. The WHERE reads the disposition alone,
+// so a row moved to new text under the same disposition still matches, and a batch
+// that committed but lost its answer reads its rows as skipped on the retry: the list
+// run again after the write is the read-back.
+export interface RecomputeGroup {
+  stored: string;
+  computed: NominationDisposition;
+  phrasing: string;
+  count: number;
+  civilian: number;
+  example: string;
+  ids: string[];
+}
+export interface RecomputeResult {
+  rows: number;
+  changed: number;
+  written: number;
+  skipped: number;
+  residual: number;
+  groups: RecomputeGroup[];
+}
+const RECOMPUTE_BATCH = 100;
+
+export function nominationPhrasing(text: string | null): string {
+  return text == null ? "(no text)" : text.replace(/(Committee on )([^.,]*)/g, "$1…").replace(/\d+/g, "#");
+}
+
+export async function recomputeNominationDispositions(opts: { write?: boolean } = {}): Promise<RecomputeResult> {
+  const db = getDb();
+  const rs = await dbRetry("recompute-read", () =>
+    db.execute("SELECT id, disposition, is_military, latest_action_text FROM nominations ORDER BY id"),
+  );
+  let residual = 0;
+  const changed: { id: string; stored: string; computed: NominationDisposition }[] = [];
+  const byKey = new Map<string, RecomputeGroup>();
+  for (const r of rs.rows) {
+    const id = String(r.id);
+    const stored = String(r.disposition);
+    const text = r.latest_action_text == null ? null : String(r.latest_action_text);
+    const computed = computeNominationDisposition(text);
+    if (isDispositionResidual(computed, text)) residual++;
+    if (computed === stored) continue;
+    changed.push({ id, stored, computed });
+    const phrasing = nominationPhrasing(text);
+    const key = `${stored}\u0000${computed}\u0000${phrasing}`;
+    const g = byKey.get(key) ?? { stored, computed, phrasing, count: 0, civilian: 0, example: id, ids: [] };
+    g.count++;
+    if (Number(r.is_military) === 0) g.civilian++;
+    g.ids.push(id);
+    byKey.set(key, g);
+  }
+  const groups = [...byKey.values()].sort(
+    (a, b) => b.count - a.count || a.stored.localeCompare(b.stored) || a.computed.localeCompare(b.computed) || a.phrasing.localeCompare(b.phrasing),
+  );
+  let written = 0;
+  let skipped = 0;
+  if (opts.write) {
+    for (let i = 0; i < changed.length; i += RECOMPUTE_BATCH) {
+      const chunk = changed.slice(i, i + RECOMPUTE_BATCH).map((c) => ({
+        sql: "UPDATE nominations SET disposition = ? WHERE id = ? AND disposition = ?",
+        args: [c.computed, c.id, c.stored],
+      }));
+      const done = await dbRetry("recompute-write", () => db.batch(chunk, "write"));
+      for (const d of done) {
+        if (d.rowsAffected > 0) written += d.rowsAffected;
+        else skipped++;
+      }
+    }
+  }
+  return { rows: rs.rows.length, changed: changed.length, written, skipped, residual, groups };
+}
