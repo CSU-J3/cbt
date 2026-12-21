@@ -1038,6 +1038,34 @@ function registryProblems(r: Registry): string[] {
   return problems;
 }
 
+// HO 852: each watched route's maxDuration, its route file's export against vercel.json's `functions` entry (the
+// watchdog's route has none), and each route's soft timeout, its registry softTimeoutMs or lib/cron-log.ts's
+// default, under it.
+type Durations = { routes: readonly CronRoute[]; exports: ReadonlyMap<string, number | null>; functions: ReadonlyMap<string, number | undefined> };
+function fileMaxDuration(text: string): number | null {
+  const m = /^export const maxDuration = ([\d_]+);/m.exec(text);
+  return m ? Number(m[1]!.replace(/_/g, "")) : null;
+}
+function durationProblems(d: Durations): { exports: string[]; soft: string[] } {
+  const exports: string[] = [];
+  const soft: string[] = [];
+  for (const r of d.routes) {
+    const file = `app${r.path}/route.ts`;
+    const exp = d.exports.get(r.path) ?? null;
+    const fn = d.functions.get(file);
+    if (exp == null) {
+      exports.push(`${r.path}: ${file} exports no maxDuration`);
+      continue;
+    }
+    if (r.path === WATCHDOG_PATH) {
+      if (fn !== undefined) exports.push(`${r.path}: vercel.json gives the watchdog's route ${fn}`);
+    } else if (fn !== exp) exports.push(`${r.path}: ${file} exports ${exp}, vercel.json ${fn ?? "none"}`);
+    const st = r.softTimeoutMs ?? CRON_LOG_DEFAULT;
+    if (!(st < exp * 1000)) soft.push(`${r.path}: soft timeout ${st} ms, maxDuration ${exp} s`);
+  }
+  return { exports, soft };
+}
+
 function case4(): { checks: Check[]; plants: Control[]; detail: string[] } {
   const crons = (JSON.parse(readFileSync("vercel.json", "utf8")) as { crons: Cron[] }).crons;
   const wf = ".github/workflows/watchdog-alive.yml";
@@ -1063,6 +1091,36 @@ function case4(): { checks: Check[]; plants: Control[]; detail: string[] } {
     detail.push(`plant "${what}": ${p.join("; ") || "NOT FLAGGED"}`);
     return { what: `plant flagged: ${what}`, fired: p.length > 0 };
   });
+  // HO 852: the maxDuration checks, over the 19 routes, and their two plants, each firing its own rule alone.
+  const fns = (JSON.parse(readFileSync("vercel.json", "utf8")) as { functions?: Record<string, { maxDuration?: number }> }).functions ?? {};
+  const durations: Durations = {
+    routes: CRON_ROUTES,
+    exports: new Map(CRON_ROUTES.map((r) => [r.path, existsSync(`app${r.path}/route.ts`) ? fileMaxDuration(readFileSync(`app${r.path}/route.ts`, "utf8")) : null])),
+    functions: new Map(Object.entries(fns).map(([f, v]) => [f, v.maxDuration])),
+  };
+  const dp = durationProblems(durations);
+  const withFn = CRON_ROUTES.filter((r) => durations.functions.get(`app${r.path}/route.ts`) !== undefined).length;
+  checks.push({ what: `each route file's maxDuration equals its vercel.json \`functions\` entry, the watchdog's route with none (${CRON_ROUTES.length} routes)`, ok: CRON_ROUTES.length === 19 && dp.exports.length === 0, note: dp.exports.join("; ") || `${withFn} entries, the watchdog's route none` });
+  checks.push({ what: "each route's soft timeout, its registry softTimeoutMs or the 55,000 default, sits under its maxDuration", ok: dp.soft.length === 0, note: dp.soft.join("; ") || CRON_ROUTES.map((r) => `${r.path.replace(/^\/api\/(cron\/)?/, "")} ${(r.softTimeoutMs ?? CRON_LOG_DEFAULT) / 1000}<${durations.exports.get(r.path)}`).join(", ") });
+  const meetingsAt60 = (m: ReadonlyMap<string, number | null | undefined>, key: string) => new Map([...m].map(([k, v]) => [k, k === key ? 60 : v]));
+  const durationPlants: [string, Durations, "exports" | "soft"][] = [
+    ["a route file's export read as 120", { ...durations, exports: new Map([...durations.exports].map(([k, v]) => [k, k === NOMINATIONS.path ? 120 : v])) }, "exports"],
+    [
+      "committee-meetings' registry entry at 290,000 under its 60",
+      {
+        routes: CRON_ROUTES.map((r) => (r.path === "/api/cron/committee-meetings" ? { ...r, softTimeoutMs: 290_000 } : r)),
+        exports: meetingsAt60(durations.exports, "/api/cron/committee-meetings") as Map<string, number | null>,
+        functions: meetingsAt60(durations.functions, "app/api/cron/committee-meetings/route.ts") as Map<string, number | undefined>,
+      },
+      "soft",
+    ],
+  ];
+  for (const [what, d, rule] of durationPlants) {
+    const p = durationProblems(d);
+    const other = rule === "exports" ? p.soft : p.exports;
+    detail.push(`plant "${what}": ${p[rule].join("; ") || "NOT FLAGGED"}${other.length ? `; the other rule too: ${other.join("; ")}` : ""}`);
+    plants.push({ what: `plant flagged: ${what}, by its rule alone`, fired: p[rule].length > 0 && other.length === 0 });
+  }
   return { checks, plants, detail };
 }
 
@@ -2168,7 +2226,7 @@ const P7 = {
   sync: route("/api/sync").path,
   generalBallot: route("/api/cron/general-ballot").path,
   ratingHistory: route("/api/cron/rating-history").path,
-  meetings: route("/api/cron/committee-meetings").path,
+  primaries: route("/api/cron/primaries").path,
   news: route("/api/cron/news").path,
   syncVotes: route("/api/sync-votes").path,
   raceChallengers: route("/api/cron/race-challengers").path,
@@ -2187,7 +2245,8 @@ const P7 = {
 //   /api/sync       every 6 h at 290 s: 199.999 s against 100 s, a hair under twice;
 //   general-ballot  every 2 h at 290 s: 144.999 s against 50 s, a hair under half;
 //   rating-history  daily at 55 s: 50 s against 10 s on 4 earlier rows;
-//   committee-meetings  every 12 h at 55 s: 40 s against 10 s today and the day before, its second day.
+//   primaries       twice a day at 55 s: 40 s against 10 s today and the day before, its second day. HO 852 moved
+//                   it here from committee-meetings, whose soft timeout goes to 290 s, where 40 s isn't slow.
 const ROW_AM = "2026-12-06T07:00:00";
 const ROW_COM = "2026-12-06T00:05:00";
 const ROW_NOM = "2026-12-06T09:00:00";
@@ -2214,7 +2273,7 @@ const KINDS: Seed7[] = [
   ...every(P7.sync, "2026-11-20T00:00:00", 6 * HOUR, "2026-12-06T12:00:00", (s) => ({ elapsed: s > F7ms ? 199_999 : 100_000 })),
   ...every(P7.generalBallot, "2026-11-20T00:20:00", 2 * HOUR, "2026-12-06T14:20:00", (s) => ({ elapsed: s > F7ms ? 144_999 : 50_000 })),
   ...every(P7.ratingHistory, "2026-12-02T15:00:00", DAY, "2026-12-06T15:00:00", (s) => ({ elapsed: s > F7ms ? 50_000 : 10_000 })),
-  ...every(P7.meetings, "2026-11-20T00:50:00", 12 * HOUR, "2026-12-06T12:50:00", (s) => ({ elapsed: s > F7ms - DAY ? 40_000 : 10_000 })),
+  ...every(P7.primaries, "2026-11-20T00:00:00", 12 * HOUR, "2026-12-06T12:00:00", (s) => ({ elapsed: s > F7ms - DAY ? 40_000 : 10_000 })),
 ];
 const MT7 = (s: string) => formatMT(iso(at7(s) + 20_000));
 const GOLDEN_DIGEST = [
@@ -2246,7 +2305,7 @@ const GOLDEN_DIGEST = [
   "<summary>4 already known</summary>",
   "",
   "- `/api/cron/nominations` failed its last run, at Dec 6, 2:00 AM MT, muted by #5. Row 3, the newest, reads `planted @someone 'tick' | pipe`.",
-  "- `/api/cron/committee-meetings` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.",
+  "- `/api/cron/primaries` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.",
   "- `/api/cron/lda` warned on its one run, and on 6 of 14 in the two weeks before, with `lda store-only: abc-123`.",
   "- `/api/cron/lda` warns on most runs, 1 of 1 here and 7 of 14 in the two weeks before, with `lda gaps unresolved: 2`.",
   "",
@@ -2735,8 +2794,8 @@ async function case7(v: C7, isHere: boolean): Promise<Check[]> {
     checks.push({ what: "a slow route on 4 earlier rows doesn't", ok: !d.includes(`\`${P7.ratingHistory}\``), note: lineOf(d, `\`${P7.ratingHistory}\``) ?? "no line" });
     checks.push({
       what: "a route slow for a second day sits under the fold as `still takes`",
-      ok: d.split("<details>")[1]?.includes(`- \`${P7.meetings}\` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.`) === true && !d.split("<details>")[0]!.includes(P7.meetings),
-      note: lineOf(d, `\`${P7.meetings}\``) ?? "no line",
+      ok: d.split("<details>")[1]?.includes(`- \`${P7.primaries}\` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.`) === true && !d.split("<details>")[0]!.includes(P7.primaries),
+      note: lineOf(d, `\`${P7.primaries}\``) ?? "no line",
     });
     checks.push({ what: "the fake CRON_SECRET and WATCHDOG_GITHUB_TOKEN values come out redacted", ok: !out.body.includes(FAKE_CRON_SECRET) && !out.body.includes(FAKE_TOKEN) && out.body.includes("[REDACTED:CRON_SECRET]") && out.body.includes("[REDACTED:WATCHDOG_GITHUB_TOKEN]") });
     checks.push({
