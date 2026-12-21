@@ -29,7 +29,7 @@
       "maxDuration": 300
     },
     "app/api/cron/committee-meetings/route.ts": {
-      "maxDuration": 60
+      "maxDuration": 300
     },
     "app/api/cron/kalshi/route.ts": {
       "maxDuration": 60

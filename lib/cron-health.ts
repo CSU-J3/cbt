@@ -99,7 +99,7 @@ export const CRON_ROUTES: readonly CronRoute[] = [
   // HO 756: every 6h at :05, off the shared :00 minute. 2x cadence + 1h grace.
   { path: "/api/cron/committees", schedule: "5 */6 * * *", maxStaleMs: 13 * HOUR, softTimeoutMs: 290_000 }, // every 6h at :05
   // HO 754: the meetings step's own route, split from committees. 2x cadence + 1h grace.
-  { path: "/api/cron/committee-meetings", schedule: "50 */12 * * *", maxStaleMs: 25 * HOUR }, // every 12h
+  { path: "/api/cron/committee-meetings", schedule: "50 */12 * * *", maxStaleMs: 25 * HOUR, softTimeoutMs: 290_000 }, // every 12h
   { path: "/api/sync-votes", schedule: "0 10 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily
   { path: "/api/cron/primaries", schedule: "0 0,12 * * *", maxStaleMs: 26 * HOUR }, // twice daily (HO 560 C3)
   { path: "/api/cron/rating-history", schedule: "0 15 * * *", maxStaleMs: 26 * HOUR, failuresToAlert: 1 }, // daily

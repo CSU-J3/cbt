@@ -7,8 +7,9 @@
 // committee-meeting list, refreshes every event with no stored row or an older stored
 // update_date, oldest first, and marks a stored row the list no longer carries
 // `absent_upstream_at` (kept, never deleted, hidden by the meeting queries). No new
-// detail, page or retry starts past 50s of the route's lifetime; an attempt in flight
-// is cut 3s after, inside the wrapper's 55s soft timeout. Events not reached stay owed.
+// detail, page or retry starts past 240s of the route's lifetime; an attempt in flight
+// is cut 3s after, inside the route's 290s soft timeout (HO 852; 50s and 55s before).
+// Events not reached stay owed.
 // A detail gets two tries; both failing on their own clock charges it, and five running
 // set it aside, so one detail that never answers cannot hold the queue. A run that reads
 // no list page at all records `error`. `npm run sync:meetings` runs the same function with
@@ -22,9 +23,14 @@ import { wrapCronRoute } from "@/lib/cron-log";
 import { GIVE_UP_AT, syncMeetings } from "@/lib/meetings-sync";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
-const MEETINGS_BUDGET_MS = 50_000;
+// HO 852: both chambers' list pages at today's latency. HO 851 read the list page at a
+// median 3,349 ms from Dec 17 against 1,503 ms before, and the Senate's list stopped at
+// the 50s deadline on both of Dec 20's runs. Layering, as committees' route carries it:
+// 240s budget (+3s cap) < 290s soft timeout < 300s maxDuration.
+const MEETINGS_BUDGET_MS = 240_000;
+const SOFT_TIMEOUT_MS = 290_000;
 
 function authorize(request: Request): NextResponse | null {
   const secret = process.env.CRON_SECRET;
@@ -82,7 +88,7 @@ async function handle(request: Request) {
     const chronicErr = parts;
 
     return { payload: meetings, chronicErr };
-  });
+  }, { softTimeoutMs: SOFT_TIMEOUT_MS });
 
   return NextResponse.json(result.body, { status: result.httpStatus });
 }

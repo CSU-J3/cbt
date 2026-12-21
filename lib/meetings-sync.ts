@@ -63,7 +63,8 @@ const DEFAULT_PER_TICK_LIMIT = 3_000; // detail attempts per run; about the whol
 // updateDate moves past the one recorded at the fifth.
 export const GIVE_UP_AT = 5;
 // HO 754: an attempt in flight at the deadline is aborted by the deadline plus this, so a
-// run given a 50s deadline finishes inside the cron wrapper's 55s soft timeout.
+// run given a 240s deadline finishes inside the route's 290s soft timeout (HO 852; 50s
+// and the wrapper's 55s default before).
 const DEADLINE_GRACE_MS = 3_000;
 // HO 754: more absent rows than this from one chamber's list in one run are not stamped.
 // A list that reads complete but short (an upstream fault) would otherwise hide real

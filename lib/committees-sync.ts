@@ -49,6 +49,12 @@ const API_BASE = "https://api.congress.gov/v3";
 // taken at module load kept a warm instance on the old Congress past 00:00Z Jan 3 until it was recycled.
 const COMMITTEES_LIST_LIMIT = 250;
 const PER_BILL_HTTP_TIMEOUT_MS = 8_000;
+// HO 852: the list step's fetch alone. A new list query misses Cloudflare's cache and waits
+// on Congress.gov's origin, 4.5 to 15.2 s and once past 30 s from the box (HO 851 § C), and
+// the 8 s cap failed the list step on 5 of the 10 runs from Dec 19 00:00 MST to Dec 21
+// 11:05 AM MST. The bill fetches and the members YAML keep 8 s, and the list step still
+// makes one try a tick.
+const LIST_HTTP_TIMEOUT_MS = 30_000;
 // HO 756: a bill fetch in flight at the walk's deadline is cut this long after it
 // (the HO 754 meetings pattern), so the bills step ends within 3s of its budget.
 const DEADLINE_GRACE_MS = 3_000;
@@ -100,7 +106,7 @@ export async function syncCommitteesList(): Promise<CommitteesListResult> {
   const stmts: { sql: string; args: (string | number | null)[] }[] = [];
   while (true) {
     const url = `${API_BASE}/committee/${congress}?api_key=${key}&format=json&limit=${COMMITTEES_LIST_LIMIT}&offset=${offset}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(PER_BILL_HTTP_TIMEOUT_MS) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(LIST_HTTP_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`committees list HTTP ${res.status} at offset ${offset}`);
     const j = (await res.json()) as { committees?: ApiCommittee[]; pagination?: { next?: string } };
     const rows = j.committees ?? [];
