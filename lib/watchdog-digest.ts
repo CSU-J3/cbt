@@ -23,7 +23,7 @@
 // closed at `to`, on started_at, and windows meet end to end, so each row and
 // each slot is judged once.
 //
-// Five kinds of thing count, in this order:
+// Six kinds of thing count, in this order:
 //   an open incident   each condition active after the reconcile, not muted;
 //   a failed run       an `error`, `orphaned` or `timeout` row started in the
 //                      window that no active condition holds;
@@ -34,16 +34,24 @@
 //   a slow route       the median elapsed_ms of its `success` rows in the
 //                      window is at least twice the median over the 14 days
 //                      before `from` (5 rows at least) and at least half its
-//                      soft timeout, and the 24 hours before `from` didn't pass
-//                      the same test;
+//                      soft timeout, and either the 24 hours before `from`
+//                      didn't pass the same test or (HO 852) the window's
+//                      median is at least 0.8 of the soft timeout, a second
+//                      day that *still takes*;
 //   a new warning      a warning on a `success` row in the window whose name
 //                      (its text before the first colon, each run of digits
 //                      written `#`) is on none of the route's `success` rows in
-//                      the 14 days before `from`.
+//                      the 14 days before `from`;
+//   a jumped warning   (HO 852) a known warning, its name on at least one of
+//                      those rows, whose largest count on the window's rows
+//                      naming it (warningCount) is at least 5 times the largest
+//                      on those 14 days' rows naming it with a count, and at
+//                      least 10. A name whose 14 days carry no count can't jump.
 // Three kinds sit under a fold and out of the count: a warning seen in those
-// 14 days (on at least half of the route's `success` rows there, a standing
-// one that *warns on most runs*), a slow route that passed the test the day
-// before, and a muted incident.
+// 14 days that didn't jump (on at least half of the route's `success` rows
+// there, a standing one that *warns on most runs*), a slow route that passed
+// the test the day before with its median under 0.8 of its soft timeout, and a
+// muted incident.
 //
 // Nothing here opens a store client or a socket: the route hands in the store
 // client, the run's listing and conditions, and a writer built on
@@ -92,7 +100,12 @@ export const LIST_MAX = 20;
 //   slowFactor         the window's median against the baseline's;
 //   limitShare         the window's median against the soft timeout;
 //   dayBeforeMs        the span before `from` the second-day test reads;
-//   standingShare      the share of earlier success rows a standing warning is on.
+//   standingShare      the share of earlier success rows a standing warning is on;
+//   secondDayShare     (HO 852) the window's median against the soft timeout at
+//                      which a slow route's second day counts;
+//   jumpFactor         (HO 852) a known warning's largest count in the window
+//                      against its largest in the two weeks before;
+//   jumpFloor          (HO 852) the least largest count a jump needs.
 export type DigestRules = {
   baselineMs: number;
   warningBaselineMs: number;
@@ -101,6 +114,9 @@ export type DigestRules = {
   limitShare: number;
   dayBeforeMs: number;
   standingShare: number;
+  secondDayShare: number;
+  jumpFactor: number;
+  jumpFloor: number;
 };
 export const DIGEST_RULES: DigestRules = {
   baselineMs: 14 * DAY,
@@ -110,6 +126,9 @@ export const DIGEST_RULES: DigestRules = {
   limitShare: 0.5,
   dayBeforeMs: DAY,
   standingShare: 0.5,
+  secondDayShare: 0.8,
+  jumpFactor: 5,
+  jumpFloor: 10,
 };
 // The read reaches the baseline before the day-before span: 15 days.
 export const READ_BACK_MS = DIGEST_RULES.baselineMs + DIGEST_RULES.dayBeforeMs;
@@ -250,6 +269,23 @@ export function warningName(warning: string): string {
   return (at < 0 ? warning : warning.slice(0, at)).replace(/\d+/g, "#").trim();
 }
 
+// HO 852: a warning's count, read in this order: the whole number its text
+// opens on after the first colon (HO 851's reading, a token of digits alone, so
+// `119-hres-94` after `skips 1:` reads none); then the last whole number before
+// the first colon, or in the whole text where there's no colon. With neither,
+// there's no count. So `disposition residual: 114` reads 114, `bill-rosters
+// empty-payload skips 12: 119-hres-94` reads 12, and `markets fetch failures:
+// CPI=[CPI] fred HTTP 500 …` reads none.
+export function warningCount(warning: string): number | null {
+  const at = warning.indexOf(":");
+  if (at >= 0) {
+    const lead = /^\s*(\d+)(?![\w-])/.exec(warning.slice(at + 1));
+    if (lead) return Number(lead[1]);
+  }
+  const before = (at < 0 ? warning : warning.slice(0, at)).match(/(?<![\w-])\d+(?![\w-])/g);
+  return before ? Number(before[before.length - 1]) : null;
+}
+
 export function softTimeoutOf(route: CronRoute): number {
   return route.softTimeoutMs ?? DEFAULT_SOFT_TIMEOUT_MS;
 }
@@ -376,17 +412,21 @@ function missedLine(v: RouteView, fromMs: number, toMs: number): string | null {
 const successMs = (rows: readonly RunRow[], lo: number, hi: number) =>
   rows.filter((r) => r.status === "success" && r.elapsed_ms != null && Date.parse(r.started_at) > lo && Date.parse(r.started_at) <= hi).map((r) => r.elapsed_ms!);
 
-function slowLine(v: RouteView, fromMs: number, toMs: number, rules: DigestRules): { line: string; secondDay: boolean } | null {
+// A slow route's line, and whether it counts: a first day does, and (HO 852) a
+// second day at 0.8 of its soft timeout or more.
+function slowLine(v: RouteView, fromMs: number, toMs: number, rules: DigestRules): { line: string; secondDay: boolean; counts: boolean } | null {
   const limit = softTimeoutOf(v.route);
   const today = slowTest(successMs(v.all, fromMs, toMs), successMs(v.all, fromMs - rules.baselineMs, fromMs), limit, rules);
   if (!today) return null;
   const before = fromMs - rules.dayBeforeMs;
   const yesterday = slowTest(successMs(v.all, before, fromMs), successMs(v.all, before - rules.baselineMs, before), limit, rules);
   const tail = `a median ${seconds(today.median)} s over ${today.runs} ${plural(today.runs, "run", "runs")}, against a two-week median of ${seconds(today.baseline)} s and a limit of ${seconds(limit)} s.`;
-  return yesterday ? { line: `${code(v.route.path)} still takes ${tail}`, secondDay: true } : { line: `${code(v.route.path)} took ${tail}`, secondDay: false };
+  return yesterday
+    ? { line: `${code(v.route.path)} still takes ${tail}`, secondDay: true, counts: today.median >= limit * rules.secondDayShare }
+    : { line: `${code(v.route.path)} took ${tail}`, secondDay: false, counts: true };
 }
 
-function warningLines(v: RouteView, fromMs: number, rules: DigestRules): { fresh: string[]; known: string[] } {
+function warningLines(v: RouteView, fromMs: number, rules: DigestRules): { fresh: string[]; known: string[]; jumped: string[] } {
   const win = v.window.filter((r) => r.status === "success");
   const base = v.all.filter((r) => r.status === "success" && Date.parse(r.started_at) > fromMs - rules.warningBaselineMs && Date.parse(r.started_at) <= fromMs);
   const namesOf = (r: RunRow) => new Set(warningsOf(r.error_message).map(warningName));
@@ -399,6 +439,15 @@ function warningLines(v: RouteView, fromMs: number, rules: DigestRules): { fresh
   }
   const fresh: string[] = [];
   const known: string[] = [];
+  const jumped: string[] = [];
+  // HO 852: each warning naming `name` with a count, newest row first.
+  const countsOf = (rows: readonly RunRow[], name: string) =>
+    [...rows]
+      .reverse()
+      .flatMap((r) => warningsOf(r.error_message))
+      .filter((w) => warningName(w) === name)
+      .map((w) => ({ w, n: warningCount(w) }))
+      .filter((x): x is { w: string; n: number } => x.n != null);
   const winNames = win.map(namesOf);
   const baseNames = base.map(namesOf);
   const r = code(v.route.path);
@@ -407,16 +456,31 @@ function warningLines(v: RouteView, fromMs: number, rules: DigestRules): { fresh
     const kb = baseNames.filter((s) => s.has(o.name)).length;
     const here = win.length === 1 ? "its one run" : `${k} of its ${win.length} runs`;
     const w = spanCell(o.text);
-    if (kb === 0) fresh.push(`${r} warned on ${here}, with ${w}.`);
-    else if (kb >= base.length * rules.standingShare) known.push(`${r} warns on most runs, ${k} of ${win.length} here and ${kb} of ${base.length} in the two weeks before, with ${w}.`);
+    if (kb === 0) {
+      fresh.push(`${r} warned on ${here}, with ${w}.`);
+      continue;
+    }
+    const winCounts = countsOf(win, o.name);
+    const baseCounts = countsOf(base, o.name);
+    if (winCounts.length > 0 && baseCounts.length > 0) {
+      const top = Math.max(...winCounts.map((x) => x.n));
+      const was = Math.max(...baseCounts.map((x) => x.n));
+      if (top >= rules.jumpFactor * was && top >= rules.jumpFloor) {
+        // The text shown is the newest one carrying the window's largest count.
+        const shown = spanCell(winCounts.find((x) => x.n === top)!.w);
+        jumped.push(`${r} warned on ${here}, with ${shown}, a count of ${top} against at most ${was} in the two weeks before.`);
+        continue;
+      }
+    }
+    if (kb >= base.length * rules.standingShare) known.push(`${r} warns on most runs, ${k} of ${win.length} here and ${kb} of ${base.length} in the two weeks before, with ${w}.`);
     else known.push(`${r} warned on ${here}, and on ${kb} of ${base.length} in the two weeks before, with ${w}.`);
   }
-  return { fresh, known };
+  return { fresh, known, jumped };
 }
 
 export type ComposedDigest = { digest: string; body: string; counts: DigestCounts };
 
-// The digest: its marker, headline, the five parts in order, the fold, the
+// The digest: its marker, headline, the six parts in order, the fold, the
 // closing marker; `body` adds the footer below it, which the comment never
 // carries. Error and warning text goes through spanCell (lib/watchdog.ts's
 // errorCell steps without its pipe escape), so no `@` sits outside a code span.
@@ -444,6 +508,7 @@ export function composeDigest(
   const missed: string[] = [];
   const slow: string[] = [];
   const fresh: string[] = [];
+  const jumped: string[] = [];
   const known: string[] = [...mutedIncidents];
   for (const v of views) {
     const held = new Set(input.incidents.filter((i) => i.route === v.route.path).flatMap((i) => i.rows.map((r) => r.id)));
@@ -454,15 +519,16 @@ export function composeDigest(
       if (m) missed.push(m);
     }
     const s = slowLine(v, fromMs, toMs, rules);
-    if (s && !s.secondDay) slow.push(s.line);
-    if (s && s.secondDay) known.push(s.line);
+    if (s && s.counts) slow.push(s.line);
+    if (s && !s.counts) known.push(s.line);
     const w = warningLines(v, fromMs, rules);
     fresh.push(...w.fresh);
+    jumped.push(...w.jumped);
     known.push(...w.known);
   }
 
-  const items = openIncidents.length + failed.length + missed.length + slow.length + fresh.length;
-  const counts: DigestCounts = { runs, items, open: openIncidents.length, failed: failed.length, missed: missed.length, slow: slow.length, fresh: fresh.length, known: known.length };
+  const items = openIncidents.length + failed.length + missed.length + slow.length + fresh.length + jumped.length;
+  const counts: DigestCounts = { runs, items, open: openIncidents.length, failed: failed.length, missed: missed.length, slow: slow.length, fresh: fresh.length, jumped: jumped.length, known: known.length };
   const headline = `${items === 0 ? "Nothing" : `${items} ${plural(items, "thing", "things")}`} to report from ${formatMT(input.from)} to ${formatMT(input.to)}, across ${runs} ${plural(runs, "run", "runs")}.`;
   const parts: [number, string, string[]][] = [
     [openIncidents.length, `${openIncidents.length} ${plural(openIncidents.length, "incident is", "incidents are")} open`, openIncidents],
@@ -470,6 +536,7 @@ export function composeDigest(
     [missed.length, `${missed.length} ${plural(missed.length, "route", "routes")} missed a slot`, missed],
     [slow.length, `${slow.length} ${plural(slow.length, "route takes twice as long as it did", "routes take twice as long as they did")}`, slow],
     [fresh.length, `${fresh.length} ${plural(fresh.length, "warning is", "warnings are")} new`, fresh],
+    [jumped.length, `${jumped.length} known ${plural(jumped.length, "warning", "warnings")} jumped`, jumped],
   ];
   const lines = [digestMarker(input.to, items), "", headline];
   for (const [n, heading, bullets] of parts) if (n > 0) lines.push("", `### ${heading}`, "", ...list(bullets));

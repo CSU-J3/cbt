@@ -588,8 +588,8 @@ export type IssueWriter = {
 export type Done = { op: "open" | "close"; route: string; kind: MarkerKind; issue: number | null };
 const brief = (a: Action, issue: number | null = a.op === "close" ? a.issue : null): Done => ({ op: a.op, route: a.route, kind: a.kind, issue });
 
-// HO 850: the digest's counts, and what a run did with it.
-export type DigestCounts = { runs: number; items: number; open: number; failed: number; missed: number; slow: number; fresh: number; known: number };
+// HO 850: the digest's counts, and what a run did with it. HO 852 adds `jumped`.
+export type DigestCounts = { runs: number; items: number; open: number; failed: number; missed: number; slow: number; fresh: number; jumped: number; known: number };
 export type DigestOutcome =
   | ({ op: "opened" | "edited"; issue: number; from: string; to: string } & DigestCounts)
   | { op: "muted"; issue: number }
