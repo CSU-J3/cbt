@@ -124,5 +124,14 @@ jobs:
       - name: Cron watchdog
         run: npm run check:watchdog
 
+      # HO 852 — the nominations map: the latest action texts HO 852's STEP 0
+      # read from the store and texts built for it, each read to its
+      # disposition and its residual, and HO 851's 23 groups counted. It runs
+      # the map alone (no network, no store, no secret), so it rides the
+      # secretless PR path. Each case also runs against the map it replaces,
+      # where the moved ones must fail.
+      - name: Nominations map
+        run: npm run check:nominations
+
       - name: Build
         run: npm run build

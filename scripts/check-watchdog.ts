@@ -189,6 +189,23 @@
 // the edit's POST, each composition changing an input, each rules mutant
 // changing one number, and the route-file and soft-timeout readers flagging
 // their plants. Its entry-point runs use mkdtemp's `check-watchdog-850-` prefix.
+// HO 852. Case 4 gains two checks over the 19 routes: each route file's
+// maxDuration export equals its vercel.json `functions` entry (the watchdog's
+// route has none), and each soft timeout sits under its maxDuration, with a
+// plant for each that fires its rule alone. Case 7's second-day plant moves
+// from committee-meetings, whose soft timeout went to 290 s, to primaries.
+// Case 7 gains the two rules: a second day at 0.8 of its limit counts as
+// `still takes`, a hair under stays folded and a third day at 0.8 counts;
+// warningCount's five readings; a count of 10 at 5 times the two weeks'
+// largest jumps, once, above the fold, counted by `items` and the marker,
+// while 9, 49 against 10 and a name with no count in its two weeks stay
+// folded; and the kinds fixture gains a counted second day (sync-votes) and a
+// jumped warning (race-challengers). Its mutants: the share test dropped, the
+// floor of 10 dropped and the factor dropped (each DIGEST_RULES with one
+// number changed), the count read after the colon alone, the count read as
+// the text's first number, a jumped warning left in the fold too, and
+// `jumped` left out of `items` (the tree's composition rewritten, each
+// counting its rewrite for the controls).
 //
 //   npm run check:watchdog
 import { spawn, spawnSync } from "node:child_process";
@@ -250,10 +267,12 @@ import {
 } from "../lib/watchdog";
 import {
   DEFAULT_SOFT_TIMEOUT_MS as DIGEST_DEFAULT_SOFT_TIMEOUT_MS,
+  DIGEST_END,
   DIGEST_MARKER_LINE,
   DIGEST_RULES,
   WARNING_SEPARATOR as DIGEST_WARNING_SEPARATOR,
   composeDigest,
+  digestMarker,
   digestTick,
   digestWindow,
   incidentsOf,
@@ -261,6 +280,7 @@ import {
   readDigestRows,
   seconds,
   standingIssue,
+  warningCount,
   warningName,
   warningsOf,
   type DigestIncident,
@@ -2246,7 +2266,11 @@ const P7 = {
 //   general-ballot  every 2 h at 290 s: 144.999 s against 50 s, a hair under half;
 //   rating-history  daily at 55 s: 50 s against 10 s on 4 earlier rows;
 //   primaries       twice a day at 55 s: 40 s against 10 s today and the day before, its second day. HO 852 moved
-//                   it here from committee-meetings, whose soft timeout goes to 290 s, where 40 s isn't slow.
+//                   it here from committee-meetings, whose soft timeout went to 290 s, where 40 s isn't slow;
+//   sync-votes      daily at 55 s: 50 s against 20 s today and the day before, a second day at 0.8 of its limit
+//                   or more, so it counts (HO 852);
+//   race-challengers  daily: `race pages skipped N: tx-28` on 3 of the 14 earlier success rows, at most 2, and 12
+//                   on the window's run, 6 times that and at least 10, so it jumps (HO 852).
 const ROW_AM = "2026-12-06T07:00:00";
 const ROW_COM = "2026-12-06T00:05:00";
 const ROW_NOM = "2026-12-06T09:00:00";
@@ -2274,12 +2298,19 @@ const KINDS: Seed7[] = [
   ...every(P7.generalBallot, "2026-11-20T00:20:00", 2 * HOUR, "2026-12-06T14:20:00", (s) => ({ elapsed: s > F7ms ? 144_999 : 50_000 })),
   ...every(P7.ratingHistory, "2026-12-02T15:00:00", DAY, "2026-12-06T15:00:00", (s) => ({ elapsed: s > F7ms ? 50_000 : 10_000 })),
   ...every(P7.primaries, "2026-11-20T00:00:00", 12 * HOUR, "2026-12-06T12:00:00", (s) => ({ elapsed: s > F7ms - DAY ? 40_000 : 10_000 })),
+  ...every(P7.syncVotes, "2026-11-20T10:00:00", DAY, "2026-12-06T10:00:00", (s) => ({ elapsed: s > F7ms - DAY ? 50_000 : 20_000 })),
+  ...every(P7.raceChallengers, "2026-11-20T12:30:00", DAY, "2026-12-06T12:30:00", (s) => {
+    const d = new Date(s).getUTCDate();
+    if (s > F7ms) return { elapsed: 5_000, err: "race pages skipped 12: tx-28, oh-09" };
+    if (d === 25 || d === 28 || d === 2) return { elapsed: 5_000, err: `race pages skipped ${d === 28 ? 2 : 1}: tx-28` };
+    return { elapsed: 5_000 };
+  }),
 ];
 const MT7 = (s: string) => formatMT(iso(at7(s) + 20_000));
 const GOLDEN_DIGEST = [
-  "<!-- watchdog-digest through=2026-12-06T15:20Z items=5 -->",
+  "<!-- watchdog-digest through=2026-12-06T15:20Z items=7 -->",
   "",
-  "5 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 182 runs.",
+  "7 things to report from Dec 5, 8:20 AM MT to Dec 6, 8:20 AM MT, across 184 runs.",
   "",
   "### 1 incident is open",
   "",
@@ -2293,13 +2324,18 @@ const GOLDEN_DIGEST = [
   "",
   "- `/api/cron/summarize` has no run for 1 of its 144 slots, at Dec 5, 8:00 PM MT.",
   "",
-  "### 1 route takes twice as long as it did",
+  "### 2 routes take twice as long as they did",
   "",
   "- `/api/cron/bill-rosters` took a median 145 s over 8 runs, against a two-week median of 73 s and a limit of 290 s.",
+  "- `/api/sync-votes` still takes a median 50 s over 1 run, against a two-week median of 20 s and a limit of 55 s.",
   "",
   "### 1 warning is new",
   "",
   "- `/api/cron/lda` warned on its one run, with `lda gaps: 1 inserted ([REDACTED:WATCHDOG_GITHUB_TOKEN])`.",
+  "",
+  "### 1 known warning jumped",
+  "",
+  "- `/api/cron/race-challengers` warned on its one run, with `race pages skipped 12: tx-28, oh-09`, a count of 12 against at most 2 in the two weeks before.",
   "",
   "<details>",
   "<summary>4 already known</summary>",
@@ -2510,6 +2546,7 @@ type C7 = {
   compose(input: ComposeInput, rules: DigestRules): ReturnType<typeof composeDigest>;
   run(src: FleetSources, runId: number, hooks?: { onReconciled?(p: WatchdogPayload): void }): ReturnType<typeof watchdogRun>;
   chronic(c: string | readonly string[] | undefined): string | undefined;
+  count(w: string): number | null;
   decide(e: DigestEvent): DigestDecision;
   workflow: string;
 };
@@ -2524,10 +2561,54 @@ const here7: C7 = {
   compose: (input, rules) => composeDigest(input, rules),
   run: (src, runId, hooks) => watchdogRun(src, runId, hooks),
   chronic: (c) => chronicText(c),
+  count: (w) => warningCount(w),
   decide: (e) => digestScript.decide(e) as DigestDecision,
   workflow: digestWorkflow,
 };
-const c7Seen = { due: 0, fixed: 0, trust: 0, mute: 0, upTo: 0, noRedact: 0, ahead: 0, everyEdit: 0, items0: 0, wfStarts: 0, editLogged: 0, stubPosts: 0, entryPrinted: 0, mirrorsHold: false, golden: false };
+const c7Seen = { due: 0, fixed: 0, trust: 0, mute: 0, upTo: 0, noRedact: 0, ahead: 0, everyEdit: 0, items0: 0, wfStarts: 0, editLogged: 0, stubPosts: 0, entryPrinted: 0, mirrorsHold: false, golden: false, countColon: 0, countFirst: 0, foldToo: 0, itemsOut: 0 };
+// HO 852: the mutants' readings of a count, and their rewrites of the tree's composition.
+const afterColonOnly = (w: string): number | null => {
+  const at = w.indexOf(":");
+  const m = at < 0 ? null : /^\s*(\d+)(?![\w-])/.exec(w.slice(at + 1));
+  return m ? Number(m[1]) : null;
+};
+const firstNumber = (w: string): number | null => {
+  const m = /(?<![\w-])\d+(?![\w-])/.exec(w);
+  return m ? Number(m[0]) : null;
+};
+const JUMP_HEADING = /^### \d+ known warnings? jumped$/;
+function jumpedBullets(lines: readonly string[]): string[] {
+  const h = lines.findIndex((l) => JUMP_HEADING.test(l));
+  const out: string[] = [];
+  if (h >= 0) for (let k = h + 2; k < lines.length && lines[k]!.startsWith("- "); k++) out.push(lines[k]!);
+  return out;
+}
+// The jumped lines put in the fold as well (its summary's count with them).
+function foldJumpedToo(out: ReturnType<typeof composeDigest>): ReturnType<typeof composeDigest> {
+  const lines = out.digest.split("\n");
+  const jumped = jumpedBullets(lines);
+  if (jumped.length === 0) return out;
+  c7Seen.foldToo++;
+  const d = lines.indexOf("<details>");
+  if (d >= 0) {
+    const n = Number(/^<summary>(\d+) already known<\/summary>$/.exec(lines[d + 1]!)?.[1] ?? 0);
+    lines[d + 1] = `<summary>${n + jumped.length} already known</summary>`;
+    lines.splice(d + 3, 0, ...jumped);
+  } else lines.splice(lines.indexOf(DIGEST_END), 0, "<details>", `<summary>${jumped.length} already known</summary>`, "", ...jumped, "", "</details>", "");
+  const digest = lines.join("\n");
+  return { digest, body: out.body.replace(out.digest, digest), counts: { ...out.counts, known: out.counts.known + jumped.length } };
+}
+// `items` without the jumped lines: the marker and the headline count the rest.
+function itemsWithoutJumped(out: ReturnType<typeof composeDigest>, to: string): ReturnType<typeof composeDigest> {
+  if (out.counts.jumped === 0) return out;
+  c7Seen.itemsOut++;
+  const items = out.counts.items - out.counts.jumped;
+  const lines = out.digest.split("\n");
+  lines[0] = digestMarker(to, items);
+  lines[2] = lines[2]!.replace(/^(\d+ things?|Nothing) to report/, items === 0 ? "Nothing to report" : `${items} ${items === 1 ? "thing" : "things"} to report`);
+  const digest = lines.join("\n");
+  return { digest, body: out.body.replace(out.digest, digest), counts: { ...out.counts, items } };
+}
 const mutants7: { name: string; impl: C7 }[] = [
   {
     name: "a digest due on every run",
@@ -2660,6 +2741,34 @@ const mutants7: { name: string; impl: C7 }[] = [
     if (text !== digestWorkflow) c7Seen.wfStarts++;
     return { name: "the workflow without its startsWith", impl: { ...here7, workflow: text } };
   })(),
+  // HO 852's.
+  { name: "the share test dropped", impl: { ...here7, rules: { ...DIGEST_RULES, secondDayShare: 0 } } },
+  { name: "the floor of 10 dropped", impl: { ...here7, rules: { ...DIGEST_RULES, jumpFloor: 0 } } },
+  { name: "the factor dropped", impl: { ...here7, rules: { ...DIGEST_RULES, jumpFactor: 0 } } },
+  {
+    name: "the count read after the colon alone",
+    impl: {
+      ...here7,
+      count: (w) => {
+        const n = afterColonOnly(w);
+        if (n !== warningCount(w)) c7Seen.countColon++;
+        return n;
+      },
+    },
+  },
+  {
+    name: "the count read as the text's first number",
+    impl: {
+      ...here7,
+      count: (w) => {
+        const n = firstNumber(w);
+        if (n !== warningCount(w)) c7Seen.countFirst++;
+        return n;
+      },
+    },
+  },
+  { name: "a jumped warning left in the fold too", impl: { ...here7, compose: (input, rules) => foldJumpedToo(composeDigest(input, rules)) } },
+  { name: "`jumped` left out of `items`", impl: { ...here7, compose: (input, rules) => itemsWithoutJumped(composeDigest(input, rules), input.to) } },
 ];
 
 async function kindsDigest(v: C7) {
@@ -2796,6 +2905,16 @@ async function case7(v: C7, isHere: boolean): Promise<Check[]> {
       what: "a route slow for a second day sits under the fold as `still takes`",
       ok: d.split("<details>")[1]?.includes(`- \`${P7.primaries}\` still takes a median 40 s over 2 runs, against a two-week median of 10 s and a limit of 55 s.`) === true && !d.split("<details>")[0]!.includes(P7.primaries),
       note: lineOf(d, `\`${P7.primaries}\``) ?? "no line",
+    });
+    checks.push({
+      what: "a second day at 0.8 of its limit or more counts, under the slow heading as `still takes`",
+      ok: d.split("<details>")[0]!.includes(`\n- \`${P7.syncVotes}\` still takes a median 50 s over 1 run, against a two-week median of 20 s and a limit of 55 s.\n`) && !(d.split("<details>")[1] ?? "").includes(P7.syncVotes),
+      note: lineOf(d, `\`${P7.syncVotes}\``) ?? "no line",
+    });
+    checks.push({
+      what: "a known warning whose count jumped sits once, above the fold, under `1 known warning jumped`",
+      ok: d.split("<details>")[0]!.includes(`\n### 1 known warning jumped\n\n- \`${P7.raceChallengers}\` warned on its one run, with \`race pages skipped 12: tx-28, oh-09\`, a count of 12 against at most 2 in the two weeks before.\n`) && d.split(P7.raceChallengers).length === 2,
+      note: lineOf(d, `\`${P7.raceChallengers}\``) ?? "no line",
     });
     checks.push({ what: "the fake CRON_SECRET and WATCHDOG_GITHUB_TOKEN values come out redacted", ok: !out.body.includes(FAKE_CRON_SECRET) && !out.body.includes(FAKE_TOKEN) && out.body.includes("[REDACTED:CRON_SECRET]") && out.body.includes("[REDACTED:WATCHDOG_GITHUB_TOKEN]") });
     checks.push({
@@ -3044,6 +3163,65 @@ async function case7(v: C7, isHere: boolean): Promise<Check[]> {
     }
   }
 
+  // HO 852: the two rules, each on its own input (no store).
+  {
+    rowId = 700;
+    const compose = (rows: Record<string, RunRow[]>) => v.compose({ routes: CRON_ROUTES, rowsByPath: new Map(Object.entries(rows)), incidents: [], from: F7, to: T7 }, v.rules);
+    const above = (d: string) => d.split("<details>")[0]!;
+    const fold = (d: string) => d.split("<details>")[1] ?? "";
+    const items = (d: string) => parseDigestMarker(d)?.items;
+    // A daily route's 17 rows, the window's last: the newest `days` at `ms`, the rest at 10 s, each carrying
+    // its warning from `errs` (newest first).
+    const daily = (time: string, days: number, ms: number, errs: (string | null)[] = []) => {
+      const out: RunRow[] = [];
+      for (let k = 16; k >= 0; k--) out.push(r7(iso(at7(time) - k * DAY).slice(0, 19), "success", k < days ? ms : 10_000, errs[k] ?? null));
+      return out;
+    };
+    // A slow route's second day, on sync-votes (daily at 10:00 UTC, its limit 55 s, so 0.8 is 44 s).
+    const sv = (m: string) => `- \`${P7.syncVotes}\` still takes a median ${m} s over 1 run, against a two-week median of 10 s and a limit of 55 s.`;
+    const at08 = compose({ [P7.syncVotes]: daily("2026-12-06T10:00:00", 2, 44_000) }).digest;
+    const under = compose({ [P7.syncVotes]: daily("2026-12-06T10:00:00", 2, 43_999) }).digest;
+    const third = compose({ [P7.syncVotes]: daily("2026-12-06T10:00:00", 3, 44_000) }).digest;
+    checks.push({ what: "a second day at exactly 0.8 of its limit counts, as `still takes` under `1 route takes twice as long as it did`", ok: above(at08).includes(`\n### 1 route takes twice as long as it did\n\n${sv("44")}\n`) && items(at08) === 1, note: lineOf(at08, `\`${P7.syncVotes}\``) ?? "no line" });
+    checks.push({ what: "one a hair under 0.8 stays under the fold", ok: !above(under).includes(P7.syncVotes) && fold(under).includes(`\n${sv("44")}\n`) && items(under) === 0, note: `items ${items(under)}; ${lineOf(under, `\`${P7.syncVotes}\``) ?? "no line"}` });
+    checks.push({ what: "a third day at 0.8 counts too", ok: above(third).includes(`\n${sv("44")}\n`) && items(third) === 1, note: `items ${items(third)}` });
+    // warningCount, through the variant's reader.
+    const readings: [string, number | null][] = [
+      ["disposition residual: 114", 114],
+      ["bill-rosters empty-payload skips 12: 119-hres-94", 12],
+      ["meetings walk stopped at the deadline with 1 owed events not reached", 1],
+      ["bills set aside after 5 failed walks: 2 (e.g. 119-hr-1, 119-hr-2)", 2],
+      ["markets fetch failures: CPI=[CPI] fred HTTP 500 after 3 tries", null],
+      // The review's two: the last of two numbers before a colon (or in a text with none), and digits inside an id
+      // on that path, which read none.
+      ["sync stopped after 3 of 40 bills", 40],
+      ["bill 119-hr-1 stuck", null],
+    ];
+    const misread = readings.filter(([w, n]) => v.count(w) !== n);
+    checks.push({ what: "warningCount gives each of § 1.D's five readings, and the review's two", ok: misread.length === 0, note: readings.map(([w]) => `${JSON.stringify(w.slice(0, 24))} ${v.count(w)}`).join("; ") });
+    // A known warning's jump, on nominations (daily at 09:00 UTC): the window's run and the 14 before it.
+    const nom = (win: string, base: (string | null)[]) => daily("2026-12-06T09:00:00", 0, 6_000, [win, ...base]);
+    const j10 = compose({ [P7.nominations]: nom("disposition residual: 10", ["disposition residual: 2", null, "disposition residual: 1"]) }).digest;
+    const j10Line = `- \`${P7.nominations}\` warned on its one run, with \`disposition residual: 10\`, a count of 10 against at most 2 in the two weeks before.`;
+    checks.push({
+      what: "a count of exactly 10 at exactly 5 times the two weeks' largest jumps: once, above the fold, under `1 known warning jumped`, and `items` and the marker count it",
+      ok: above(j10).includes(`\n### 1 known warning jumped\n\n${j10Line}\n`) && j10.split(j10Line).length === 2 && !j10.includes("<details>") && items(j10) === 1 && j10.split("\n")[2]!.startsWith("1 thing to report"),
+      note: `items ${items(j10)}; ${j10.split("\n").filter((l) => l.startsWith("- ") || l.startsWith("### ")).join(" | ")}`,
+    });
+    const folded = (d: string, text: string) => !above(d).includes(P7.nominations) && fold(d).includes(`with \`${text}\`.`) && items(d) === 0;
+    const j9 = compose({ [P7.nominations]: nom("disposition residual: 9", ["disposition residual: 1"]) }).digest;
+    const j49 = compose({ [P7.nominations]: nom("disposition residual: 49", ["disposition residual: 10"]) }).digest;
+    const none = compose({ [P7.nominations]: nom("lda store-only: 40", ["lda store-only: uuid-3"]) }).digest;
+    checks.push({ what: "9 at 9 times the two weeks' largest stays folded, under the floor of 10", ok: folded(j9, "disposition residual: 9"), note: lineOf(j9, `\`${P7.nominations}\``) ?? "no line" });
+    checks.push({ what: "49 against 10, a hair under 5 times, stays folded", ok: folded(j49, "disposition residual: 49"), note: lineOf(j49, `\`${P7.nominations}\``) ?? "no line" });
+    checks.push({ what: "a known name with no count in its two weeks stays folded", ok: folded(none, "lda store-only: 40"), note: lineOf(none, `\`${P7.nominations}\``) ?? "no line" });
+    const two = compose({
+      [P7.nominations]: nom("disposition residual: 10", ["disposition residual: 2"]),
+      [P7.amendments]: daily("2026-12-06T07:00:00", 0, 8_000, ["Congress.gov retries: 20", "Congress.gov retries: 1"]),
+    }).digest;
+    checks.push({ what: "two jumped warnings read `2 known warnings jumped`", ok: above(two).includes("\n### 2 known warnings jumped\n") && items(two) === 2, note: two.split("\n").filter((l) => l.startsWith("### ")).join(" | ") });
+  }
+
   // The warnings: the wrapper's join and the digest's split.
   {
     const ws = ["alpha: a; b", "bravo: c", "charlie: d; e; f"];
@@ -3104,7 +3282,7 @@ async function case7(v: C7, isHere: boolean): Promise<Check[]> {
     const gBody = golden.act === "comment" ? golden.body : "";
     checks.push({
       what: "the golden digest's comment holds one `@` outside its code spans, the owner's at index 0, and no marker or footer",
-      ok: gBody.startsWith("@CSU-J3, 5 things to report") && outsideSpans(gBody).split("@").length === 2 && outsideSpans(gBody).indexOf("@") === 0 && !gBody.includes("<!--") && !gBody.includes("rewrites this issue"),
+      ok: gBody.startsWith("@CSU-J3, 7 things to report") && outsideSpans(gBody).split("@").length === 2 && outsideSpans(gBody).indexOf("@") === 0 && !gBody.includes("<!--") && !gBody.includes("rewrites this issue"),
       note: `${gBody.length} characters`,
     });
   }
@@ -3339,10 +3517,10 @@ await runCase("5. the hardening", here5, mutants5, case5, () => [
     { what: `the recording client's log held the due run's edit (${c7Seen.editLogged})`, fired: c7Seen.editLogged > 0 },
     { what: `the stub on 127.0.0.1 logged the edit's POST (${c7Seen.stubPosts}), and the entry-point runs printed (${c7Seen.entryPrinted} of 4) where the import printed nothing (${digestImport.printed.length})`, fired: c7Seen.stubPosts === 1 && c7Seen.entryPrinted === 4 && digestImport.printed.length === 0 },
     {
-      what: `each composition changed an input: due ${c7Seen.due}, 24 hours ${c7Seen.fixed}, trust ${c7Seen.trust}, mute ${c7Seen.mute}, rows past to ${c7Seen.upTo}, the credentials unset ${c7Seen.noRedact}, the digest ahead ${c7Seen.ahead}, every edit ${c7Seen.everyEdit}, items=0 ${c7Seen.items0}, the workflow ${c7Seen.wfStarts}`,
-      fired: [c7Seen.due, c7Seen.fixed, c7Seen.trust, c7Seen.mute, c7Seen.upTo, c7Seen.noRedact, c7Seen.ahead, c7Seen.everyEdit, c7Seen.items0].every((n) => n > 0) && c7Seen.wfStarts === 1,
+      what: `each composition changed an input: due ${c7Seen.due}, 24 hours ${c7Seen.fixed}, trust ${c7Seen.trust}, mute ${c7Seen.mute}, rows past to ${c7Seen.upTo}, the credentials unset ${c7Seen.noRedact}, the digest ahead ${c7Seen.ahead}, every edit ${c7Seen.everyEdit}, items=0 ${c7Seen.items0}, the workflow ${c7Seen.wfStarts}, the count after the colon ${c7Seen.countColon}, the first number ${c7Seen.countFirst}, the fold too ${c7Seen.foldToo}, items without the jumped ${c7Seen.itemsOut}`,
+      fired: [c7Seen.due, c7Seen.fixed, c7Seen.trust, c7Seen.mute, c7Seen.upTo, c7Seen.noRedact, c7Seen.ahead, c7Seen.everyEdit, c7Seen.items0, c7Seen.countColon, c7Seen.countFirst, c7Seen.foldToo, c7Seen.itemsOut].every((n) => n > 0) && c7Seen.wfStarts === 1,
     },
-    { what: `each rules mutant changes one number of DIGEST_RULES (${rulesChanged.join(", ")})`, fired: rulesChanged.length === 3 && rulesChanged.every((n) => n === 1) },
+    { what: `each rules mutant changes one number of DIGEST_RULES (${rulesChanged.join(", ")})`, fired: rulesChanged.length === 6 && rulesChanged.every((n) => n === 1) },
     { what: `the route-file join reader flags each of its ${plants.length} plants (${plantsFlagged})`, fired: plantsFlagged === plants.length },
     { what: `the soft-timeout reader flags a registry value 10 s off (${timeoutPlant.join("; ") || "not flagged"})`, fired: timeoutPlant.length === 1 },
   ]);
