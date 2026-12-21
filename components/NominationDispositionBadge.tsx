@@ -2,13 +2,15 @@ import type { NominationDisposition } from "@/lib/nominations-sync";
 
 // HO 456 — the nomination disposition as a colored badge. Reuses the vote-outcome
 // palette (the same green/red the amendments disposition dot uses — confirmed is a
-// positive Senate vote outcome, returned/withdrawn negative) + amber for the
-// in-pipeline stages. Exported label/color maps so the /nominations disposition
-// strip renders the same vocabulary without a second source of truth.
+// positive Senate vote outcome, returned/withdrawn/rejected negative, rejected since
+// HO 853) + amber for the in-pipeline stages. Exported label/color maps so the
+// /nominations disposition strip renders the same vocabulary without a second source
+// of truth.
 export const DISPOSITION_LABEL: Record<NominationDisposition, string> = {
   confirmed: "Confirmed",
   returned: "Returned to president",
   withdrawn: "Withdrawn",
+  rejected: "Rejected",
   calendar: "On calendar",
   reported: "Reported",
   hearings: "Hearings held",
@@ -18,7 +20,7 @@ export const DISPOSITION_LABEL: Record<NominationDisposition, string> = {
 
 export function dispositionColor(d: NominationDisposition): string {
   if (d === "confirmed") return "var(--vote-yea)";
-  if (d === "returned" || d === "withdrawn") return "var(--vote-nay)";
+  if (d === "returned" || d === "withdrawn" || d === "rejected") return "var(--vote-nay)";
   return "var(--accent-amber)"; // calendar / reported / hearings / referred / received
 }
 

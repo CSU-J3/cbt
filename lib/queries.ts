@@ -5315,7 +5315,7 @@ export const getSenateAmendmentMotions = unstable_cache(
 // the corpus is ~1,879 rows (smaller than bills), so a GROUP BY computes live, no
 // rollup blob (the amendments/bills-scale call, not the lda_* precompute one).
 const NOMINATION_PIPELINE_ORDER: NominationDisposition[] = [
-  "confirmed", "returned", "withdrawn", "calendar", "reported", "hearings", "referred", "received",
+  "confirmed", "returned", "withdrawn", "rejected", "calendar", "reported", "hearings", "referred", "received",
 ];
 const NOMINATION_DISPOSITION_SET = new Set<string>(NOMINATION_PIPELINE_ORDER);
 const NOMINATIONS_PAGE_SIZE = 25;

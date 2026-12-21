@@ -69,7 +69,8 @@ interface ListResponse {
 export type NominationDisposition =
   | "confirmed"
   | "returned"
-  | "withdrawn" // terminal
+  | "withdrawn"
+  | "rejected" // terminal
   | "calendar"
   | "reported"
   | "hearings"
@@ -81,6 +82,9 @@ export function computeNominationDisposition(text: string | null): NominationDis
   const t = text.toLowerCase();
   // terminal first
   if (/\bconfirmed\b/.test(t)) return "confirmed";
+  // HO 853: the Senate's disapproval reads `rejected`, ahead of the reconsider test,
+  // so a tabled motion to reconsider the vote that disapproved one reads it too.
+  if (/\bdisapproved\b|\bnomination (was )?rejected\b/.test(t)) return "rejected";
   // A motion to reconsider is only entered on a COMPLETED vote, and for a
   // nomination that vote is a confirmation ~always (rejections get withdrawn/
   // returned, never voted down), so tabling the reconsider = confirmation
