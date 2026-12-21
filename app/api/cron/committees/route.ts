@@ -8,7 +8,10 @@
 // (`bills.outage` / `bills.authFailed`), and in that case charges no bill.
 //
 // 1. Committees list — full refresh from `/committee/{N}`, N derived (HO 712).
-//    One paginated pass, sub-second.
+//    One paginated pass, one try a tick, each page's fetch under its own 30s cap
+//    since HO 852 (`LIST_HTTP_TIMEOUT_MS`, lib/committees-sync.ts): a new list
+//    query waits on Congress.gov's origin, and the 8s cap failed this step on 5 of
+//    10 runs.
 // 2. Committee members — full refresh from unitedstates/congress-
 //    legislators YAML. One HTTP fetch + parse + upsert per committee.
 // 3. Committee bills — keyed per bill (HO 753): walks the 119th bills that

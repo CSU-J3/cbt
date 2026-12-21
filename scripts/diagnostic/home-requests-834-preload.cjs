@@ -24,6 +24,14 @@
 //     characters (SQL only, never its arguments), its duration and status.
 //
 // It changes nothing else: every other fetch passes through untouched.
+//
+// On Windows under Git Bash, NODE_OPTIONS carries this file by its Windows path,
+// since MSYS converts no path inside it (HO 853):
+//   HOME_PROBE_LOG=<log> NODE_OPTIONS="--require $(cygpath -m "$PWD")/scripts/diagnostic/home-requests-834-preload.cjs" \
+//     npm run <script>
+// A POSIX path (/c/Users/…) there fails at load, "Could not determine Node.js
+// install directory" or MODULE_NOT_FOUND, before any store request (HO 852's HALT
+// paste, flag 4). A path given to `node --require` on the command line is converted.
 "use strict";
 const fs = require("node:fs");
 const http = require("node:http");
