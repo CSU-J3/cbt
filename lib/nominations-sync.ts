@@ -59,6 +59,13 @@ interface ListResponse {
 // probe's clean 100%-coverage vocabulary maps to the confirmation pipeline
 // (Received → Referred → Hearings → Reported → Calendar → Confirmed / Returned /
 // Withdrawn). Terminal outcomes first, then latest-stage-wins for the pipeline.
+// HO 852 (HO 851's census, docs/probes/851-congress-slowdown.md § D): 191 of the
+// 119th's 2,485 read `received` on a later stage on Dec 20. "Received message of
+// withdrawal of nomination from the President." (77) now reads `withdrawn`; the
+// Senate's floor ("Considered by Senate.", 103; any text naming cloture, 9; a
+// unanimous-consent agreement, 2) reads `calendar`, the stage a nomination on the
+// floor sits in; and a sequential referral's "when reported by" clause (2) no
+// longer reads `reported`.
 export type NominationDisposition =
   | "confirmed"
   | "returned"
@@ -81,10 +88,15 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // (a different, negative outcome) can't match (HO 456).
   if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t)) return "confirmed";
   if (/returned to the president/.test(t)) return "returned";
-  if (/\bwithdrawn\b/.test(t)) return "withdrawn";
+  // HO 852: "withdrawal" too. A text naming a motion stays out: a cloture motion
+  // can be withdrawn, and that leaves the nomination on the floor.
+  if (/\bwithdraw(n|al)\b/.test(t) && !/\bmotion\b/.test(t)) return "withdrawn";
   // in-pipeline, latest-stage-wins order
-  if (/executive calendar/.test(t)) return "calendar";
-  if (/ordered.*reported|reported by/.test(t)) return "reported";
+  // HO 852: the Senate's floor joins the calendar.
+  if (/executive calendar|\bconsidered by senate\b|\bcloture\b|unanimous consent agreement/.test(t)) return "calendar";
+  // HO 852: a sequential referral's "…; when reported by the Committee on X, … to
+  // be sequentially referred to …" reads `referred` below.
+  if (/ordered.*reported|(?<!when )reported by/.test(t)) return "reported";
   if (/hearings held/.test(t)) return "hearings";
   if (/referred to the committee/.test(t)) return "referred";
   return "received"; // "received in the senate and referred" lead / anything unmatched
@@ -93,9 +105,15 @@ export function computeNominationDisposition(text: string | null): NominationDis
 // A `received` result on NON-null text that ISN'T a received/referred lead is a
 // residual — a terminal/pipeline phrasing the map missed. Persisted column, so it
 // matters; the sync counts + samples these (the coverage diagnostic is §4).
-const RECEIVED_LEAD_RE = /received|referred/;
-function isDispositionResidual(disp: NominationDisposition, text: string | null): boolean {
-  return disp === "received" && !!text && !RECEIVED_LEAD_RE.test(text.toLowerCase());
+// HO 852: the lead is a text opening on "Received in the Senate", or one naming a
+// referral. The old test passed any text naming "received", so the 77 withdrawals
+// ("Received message of withdrawal…") never counted (HO 851's census, § D).
+const RECEIVED_LEAD_RE = /^received in the senate/;
+const REFERRAL_RE = /\breferred\b/;
+export function isDispositionResidual(disp: NominationDisposition, text: string | null): boolean {
+  if (disp !== "received" || !text) return false;
+  const t = text.trim().toLowerCase();
+  return !RECEIVED_LEAD_RE.test(t) && !REFERRAL_RE.test(t);
 }
 
 // ---------------------------------------------------------------------------
