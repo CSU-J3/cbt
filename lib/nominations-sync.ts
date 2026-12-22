@@ -58,7 +58,8 @@ interface ListResponse {
 // Disposition model (the differentiator). Deterministic, persisted at sync. The
 // probe's clean 100%-coverage vocabulary maps to the confirmation pipeline
 // (Received → Referred → Hearings → Reported → Calendar → Confirmed / Returned /
-// Withdrawn). Terminal outcomes first, then latest-stage-wins for the pipeline.
+// Withdrawn / Rejected). Terminal outcomes first, then latest-stage-wins for the
+// pipeline.
 // HO 852 (HO 851's census, docs/probes/851-congress-slowdown.md § D): 191 of the
 // 119th's 2,485 read `received` on a later stage on Dec 20. "Received message of
 // withdrawal of nomination from the President." (77) now reads `withdrawn`; the

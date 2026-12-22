@@ -26,7 +26,10 @@
 // It changes nothing else: every other fetch passes through untouched.
 //
 // On Windows under Git Bash, NODE_OPTIONS carries this file by its Windows path,
-// since MSYS converts no path inside it (HO 853):
+// since MSYS converts no path inside it (HO 853). The template opens on the .env
+// export (HO 854): this file throws "[probe] TURSO_DATABASE_URL is not set" at load
+// without the store's URL in the environment.
+//   set -a; . ./.env; set +a
 //   HOME_PROBE_LOG=<log> NODE_OPTIONS="--require $(cygpath -m "$PWD")/scripts/diagnostic/home-requests-834-preload.cjs" \
 //     npm run <script>
 // A POSIX path (/c/Users/…) there fails at load, "Could not determine Node.js
