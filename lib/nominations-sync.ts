@@ -70,6 +70,10 @@ interface ListResponse {
 // Dec 20) reads `rejected`, a terminal outcome; the confirmed test passes by a text
 // saying a nomination was "not confirmed", which with no other reading falls to the
 // residual; and "Referred sequentially to the Committee on …" reads `referred`.
+// HO 854: a tabled motion to reconsider the vote by which a nomination was "not
+// confirmed" falls to the residual; "Nomination referred jointly to the Committees
+// on …" reads `referred`; and the residual counts a `received` on any text that
+// doesn't open on "Received in the Senate".
 export type NominationDisposition =
   | "confirmed"
   | "returned"
@@ -94,11 +98,14 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // nomination that vote is a confirmation ~always, so tabling the reconsider =
   // confirmation finalized. The Senate does vote one down: on Dec 20 it disapproved
   // 119-pn1022-24 and 119-pn1425-00 (HO 853). So a tabled reconsider whose text
-  // doesn't say how the vote went still reads `confirmed`, and one naming a
-  // disapproval reads `rejected` above first. Require `reconsider` so a bare
+  // doesn't say how the vote went still reads `confirmed` (119-pn11-22's "Motion by
+  // Senator Thune to reconsider tabled in Senate…"), and one naming a disapproval
+  // reads `rejected` above first. HO 854: one naming the vote by which a nomination
+  // was "not confirmed" passes this test by and, with no other reading, lands at
+  // `received`, where the residual counts it. Require `reconsider` so a bare
   // "motion to table [the nomination]" (a different, negative outcome) can't match
   // (HO 456).
-  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t)) return "confirmed";
+  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t) && !/\bnot confirmed\b/.test(t)) return "confirmed";
   if (/returned to the president/.test(t)) return "returned";
   // HO 852: "withdrawal" too. A text naming a motion stays out: a cloture motion
   // can be withdrawn, and that leaves the nomination on the floor.
@@ -110,23 +117,28 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // be sequentially referred to …" reads `referred` below.
   if (/ordered.*reported|(?<!when )reported by/.test(t)) return "reported";
   if (/hearings held/.test(t)) return "hearings";
-  // HO 853: "Referred sequentially to the Committee on …" too.
-  if (/referred (sequentially )?to the committee/.test(t)) return "referred";
+  // HO 853: "Referred sequentially to the Committee on …" too. HO 854: and a joint
+  // referral, "Nomination referred jointly to the Committees on …".
+  if (/referred (jointly |sequentially )?to the committee/.test(t)) return "referred";
   return "received"; // "received in the senate and referred" lead / anything unmatched
 }
 
-// A `received` result on NON-null text that ISN'T a received/referred lead is a
+// A `received` result on NON-null text that ISN'T a received lead is a
 // residual — a terminal/pipeline phrasing the map missed. Persisted column, so it
 // matters; the sync counts + samples these (the coverage diagnostic is §4).
 // HO 852: the lead is a text opening on "Received in the Senate", or one naming a
 // referral. The old test passed any text naming "received", so the 77 withdrawals
 // ("Received message of withdrawal…") never counted (HO 851's census, § D).
+// HO 854: the referral clause went. It passed by every referral the map misses
+// (HO 852's HALT paste found "Referred sequentially to the Committee on Finance."
+// at `received` and out of the count), and a referral the map reads is `referred`.
+// So a `received` counts on any text that doesn't open on "Received in the Senate",
+// and the nightly warning names the next referral phrasing the map doesn't know.
 const RECEIVED_LEAD_RE = /^received in the senate/;
-const REFERRAL_RE = /\breferred\b/;
 export function isDispositionResidual(disp: NominationDisposition, text: string | null): boolean {
   if (disp !== "received" || !text) return false;
   const t = text.trim().toLowerCase();
-  return !RECEIVED_LEAD_RE.test(t) && !REFERRAL_RE.test(t);
+  return !RECEIVED_LEAD_RE.test(t);
 }
 
 // ---------------------------------------------------------------------------
