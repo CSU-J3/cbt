@@ -4395,3 +4395,14 @@ Reads 1 to 5 re-ran on Nov 3's build with the same result (`nov3/reads-change.js
 - A tabled motion to reconsider a vote by which a nomination was "not confirmed" still reads `confirmed`, through the reconsider test. No row carries such a text, and the paste's flags propose the fix.
 - The map's line gains HO 853's readings, for 285 / 423 / 708. The write waits for Corey's go after the FF.
 - **Also notes now run through HO 853.**
+
+**Also (HO 854): a failed vote's tabled reconsider stops reading confirmed, a joint referral reads in committee, the residual counts every referral the map misses outside the lead, and line 17 strikes.** HO 853's FF go left four things: a tabled motion to reconsider a vote by which a nomination was "not confirmed" reading `confirmed`, a joint referral at `received` that only the residual test's referral clause kept out of the count, two comments behind, and line 17's close met. On `854-review`, five commits from `7ebe1b2`.
+
+- HO 853's FF took `main` `1664931..7ebe1b2` at 8:39:52 PM MST Dec 21, no force, with Production `8746831598`; `ci.yml` `50965091530` read *Cron watchdog* at 7 of 7, *Rollover (120th)* at 17 and *Nominations map* at 40 of 40, and `e2e-prod` `50965233476` passed 237 in 8.0 m. The write ran at 8:50:59 PM on Corey's go, 2 written and 0 skipped, and HO 851's census after it read 0 residual and 0 flagged groups. No flush.
+- STEP 0 held on all ten claims. HO 851's census at `7ebe1b2` read all 2,491 rows mapped with stored equal to computed, and one SELECT of every row's text found none naming "jointly" or "not confirmed" and none the map reads `received`.
+- § 1 adds `&& !/\bnot confirmed\b/` to the reconsider test, reads "referred jointly" as `referred`, and drops the residual test's referral clause, so a `received` counts on any text that doesn't open on "Received in the Senate". The map's pipeline comment ends at Rejected, and the preload's template opens on the `.env` export.
+- § 2's base is `7ebe1b2`'s map, so HO 853's six moved cases hold on both, and three move here: HO 853's joint referral and two built texts. `check:nominations` reads 42 of 42, and five mutants each turn their own cases red.
+- The review (three readers, a skeptic on each finding) confirmed none of eight. Two older readings stand for a later HO: a tabled reconsider of a cloture vote reads `confirmed`, and a referral behind the lead ("Received in the Senate and referred to the Senate Committee on …") stays out of the residual.
+- Leg C's list at the tip read 0 changed with a residual of 0, and HO 851's census read 0 residual and 0 flagged groups, so no write follows.
+- Line 17 is struck and moves to the archive's OPEN LOOPS on HO 853's FF census, for 284 / 424 / 708.
+- **Also notes now run through HO 854.**
