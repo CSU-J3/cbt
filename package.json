@@ -73,7 +73,8 @@
     "check:rollover": "tsx scripts/check-rollover.ts",
     "check:lda-gaps": "tsx scripts/check-lda-gaps.ts",
     "check:watchdog": "tsx scripts/check-watchdog.ts",
-    "check:nominations": "tsx scripts/check-nominations.ts"
+    "check:nominations": "tsx scripts/check-nominations.ts",
+    "check:committees-walk": "tsx scripts/check-committees-walk.ts"
   },
   "dependencies": {
     "@google/genai": "^1.51.0",

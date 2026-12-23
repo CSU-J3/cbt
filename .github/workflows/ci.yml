@@ -132,6 +132,15 @@ jobs:
       # where the moved ones must fail.
       - name: Nominations map
         run: npm run check:nominations
+      # HO 856 — the committees walk: the real syncCommitteeBills on a temporary
+      # file: store with a stub fetch, six bills in flight, a timeout charging
+      # nothing, the deadline, a 429 and a 401 ending the starts, an outage still
+      # an outage; the meetings route's two-runs-short test; and the repair's
+      # --release run as the CLI on the same store. No network, no prod store,
+      # no secret, so it rides the secretless PR path.
+      - name: Committees walk
+        run: npm run check:committees-walk
+
 
       - name: Build
         run: npm run build
