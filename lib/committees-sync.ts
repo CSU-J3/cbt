@@ -11,7 +11,9 @@
 //    the deadline or the per-tick cap leaves it selected, and a late /api/sync
 //    write selects it again: there is no shared cursor to move past anything.
 //    A bill whose walk fails five times running is set aside (`gaveUp`) until
-//    its next update_date change. Stops *starting* new bills at the deadline.
+//    its next update_date change. Since HO 856 a fetch that runs out its own
+//    clock counts as a fetch error and never as a failed walk, and the cron
+//    walks six bills at once. Stops *starting* new bills at the deadline.
 //    The one-off walk of every never-walked bill is `npm run
 //    repair:committee-bills`, not the cron.
 // 3. **Committee members** from
@@ -48,12 +50,21 @@ const API_BASE = "https://api.congress.gov/v3";
 // HO 839: no module-level congress. Each entry point reads getCurrentCongress() when it runs; a constant
 // taken at module load kept a warm instance on the old Congress past 00:00Z Jan 3 until it was recycled.
 const COMMITTEES_LIST_LIMIT = 250;
-const PER_BILL_HTTP_TIMEOUT_MS = 8_000;
+// HO 856: a bill's fetch has 20 s, above the slowest answer HO 856's read before it timed
+// from the box (about 14.7 s, one the old 8 s cut, which Cloudflare then cached). The
+// members YAML keeps 8 s.
+const MEMBERS_HTTP_TIMEOUT_MS = 8_000;
+const BILL_HTTP_TIMEOUT_MS = 20_000;
+// HO 856: the cron's walk keeps this many bills in flight. One at a time, 240 s covered
+// about 45 bills at the box's 5.3 s median for an uncached answer, and `remaining` rose
+// by 488 across Dec 22's last two runs. The repair passes no concurrency, so its pacer
+// still sees one GET at a time.
+export const WALK_CONCURRENCY = 6;
 // HO 852: the list step's fetch alone. A new list query misses Cloudflare's cache and waits
 // on Congress.gov's origin, 4.5 to 15.2 s and once past 30 s from the box (HO 851 § C), and
 // the 8 s cap failed the list step on 5 of the 10 runs from Dec 19 00:00 MST to Dec 21
-// 11:05 AM MST. The bill fetches and the members YAML keep 8 s, and the list step still
-// makes one try a tick.
+// 11:05 AM MST. The members YAML keeps 8 s and, since HO 856, a bill's fetch has 20 s
+// (BILL_HTTP_TIMEOUT_MS). The list step still makes one try a tick.
 const LIST_HTTP_TIMEOUT_MS = 30_000;
 // HO 756: a bill fetch in flight at the walk's deadline is cut this long after it
 // (the HO 754 meetings pattern), so the bills step ends within 3s of its budget.
@@ -63,7 +74,8 @@ const MEMBERSHIP_YAML_URL =
 
 // HO 753: the per-bill walk. MAX_COMMITTEE_PAGES bounds the pagination follow
 // (the endpoint pages at 20; the most any 119th bill lists is 21). GIVE_UP_AT is
-// the run of failed walks at which a bill is set aside until it changes again.
+// the run of failed walks at which a bill is set aside until it changes again. A
+// fetch that runs out its own clock isn't a failed walk (HO 856).
 // The old `committee_bills_sync_cursor` row in dashboard_state is no longer read
 // or written; it is left in place.
 const MAX_COMMITTEE_PAGES = 10;
@@ -168,7 +180,8 @@ export type CommitteeBillsResult = {
   authFailed: boolean; // HO 756: a 401/403 or a missing key ended the walk; nothing charged
   outage: boolean; // HO 756: OUTAGE_MIN_FAILURES or more failed and none walked; nothing charged
   fetchErrors: number; // a write failure counts here too
-  failed: { count: number; ids: string[] }; // this tick's failed walks, up to 20 ids
+  timedOut: number; // HO 856: of fetchErrors, the ones with no answer in time; never charged
+  failed: { count: number; ids: string[] }; // this tick's fetch errors, timeouts included since HO 856, up to 20 ids
   remaining: number; // bills still selected after the tick
   gaveUp: { count: number; ids: string[] }; // owed a walk but set aside at GIVE_UP_AT, up to 20 ids
 };
@@ -200,6 +213,17 @@ class WalkDeadlineError extends Error {
   constructor(billId: string, why = "between pages") {
     super(`deadline reached ${why} for ${billId}`);
     this.name = "WalkDeadlineError";
+  }
+}
+
+// HO 856: a fetch that ran out its own clock. Congress.gov was slow, which isn't the
+// bill's fault, so it counts as a fetch error and charges nothing. Every fetch failure
+// in the runtime logs of the four runs from 11:05 PM MT Dec 21 to 5:05 PM Dec 22 was the
+// old 8 s abort, and each was charged toward the five that set a bill aside.
+class WalkTimeoutError extends Error {
+  constructor(billId: string, ms: number) {
+    super(`no answer within ${ms} ms for ${billId}`);
+    this.name = "WalkTimeoutError";
   }
 }
 
@@ -275,6 +299,7 @@ async function fetchBillCommittees(
   bill: BillKey,
   hooks: WalkHooks = {},
   deadline = Number.POSITIVE_INFINITY,
+  timeoutMs = BILL_HTTP_TIMEOUT_MS,
 ): Promise<ApiBillCommittees> {
   let key: string;
   try {
@@ -290,20 +315,22 @@ async function fetchBillCommittees(
     await hooks.beforeFetch?.();
     // HO 756: the abort is capped at the deadline plus DEADLINE_GRACE_MS. A fetch cut
     // by the cap is the deadline's doing, so it throws WalkDeadlineError (the bill
-    // stays owed, uncharged); one that times out on its own 8s clock is a failure.
+    // stays owed, uncharged). HO 856: one that runs out its own clock, timeoutMs,
+    // throws WalkTimeoutError, a fetch error that charges nothing.
     const left = deadline + DEADLINE_GRACE_MS - Date.now();
-    const capped = left < PER_BILL_HTTP_TIMEOUT_MS;
+    const capped = left < timeoutMs;
     let j: ApiBillCommittees;
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(Math.max(1, Math.min(PER_BILL_HTTP_TIMEOUT_MS, left))) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, left))) });
       hooks.afterFetch?.(res);
       if (res.status === 429) throw new RateLimitedError(bill.id);
       if (res.status === 401 || res.status === 403) throw new WalkAuthError(bill.id, `HTTP ${res.status}`);
       if (!res.ok) throw new Error(`bill committees HTTP ${res.status} for ${bill.id}`);
       j = (await res.json()) as ApiBillCommittees;
     } catch (err) {
-      if (capped && err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
-        throw new WalkDeadlineError(bill.id, "with a fetch in flight");
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        if (capped) throw new WalkDeadlineError(bill.id, "with a fetch in flight");
+        throw new WalkTimeoutError(bill.id, timeoutMs);
       }
       throw err;
     }
@@ -372,6 +399,8 @@ export type SyncCommitteeBillsOptions = {
   // HO 756, when GIVE_UP_AT's five failures came to mean about 30h, not 60h), so an
   // outage during a run would set bills aside in minutes with nothing to bring them back.
   countFailures?: boolean;
+  concurrency?: number;       // HO 856: bills in flight at once (default 1, the repair's pacing)
+  billTimeoutMs?: number;     // HO 856: one fetch's clock (default BILL_HTTP_TIMEOUT_MS); the check shortens it
 };
 
 export async function syncCommitteeBills(
@@ -384,49 +413,68 @@ export async function syncCommitteeBills(
   let billsWalked = 0;
   let rowsUpserted = 0;
   let fetchErrors = 0;
+  let timedOut = 0;
   let deadlineHit = false;
   let rateLimited = false;
   let authFailed = false;
   const failedIds: string[] = [];
   // HO 756: failures are charged after the loop, and only if the tick was not an outage.
   const toCharge: string[] = [];
-  for (const bill of bills) {
-    if (Date.now() >= deadline) {
-      deadlineHit = true;
-      break;
-    }
-    // The stamp is the time the walk STARTED: a /api/sync write that lands while
-    // this fetch is in flight stamps a later changed_at, so the bill stays owed.
-    const walkedAt = new Date().toISOString();
-    billsProcessed++;
-    try {
-      const data = await fetchBillCommittees(bill, opts.hooks, deadline);
-      rowsUpserted += await upsertCommitteeBills(bill, data, walkedAt);
-      billsWalked++;
-    } catch (err) {
-      if (err instanceof WalkDeadlineError) {
+  // HO 856: `concurrency` workers take the bills in the selection's order. The deadline,
+  // a 429 and a rejected key each set `stop`, which ends the starts, and a fetch already
+  // in flight in another worker runs to its own end and lands. A timeout adds to
+  // `fetchErrors`, `timedOut` and `failed.ids` and charges nothing. The outage test
+  // below is unchanged, so a run in which 3 or more failed and none walked records
+  // `error`, timeouts included.
+  let next = 0;
+  let stop = false;
+  const worker = async (): Promise<void> => {
+    while (!stop && next < bills.length) {
+      if (Date.now() >= deadline) {
         deadlineHit = true;
-        billsProcessed--;
-        console.warn(`[committees] ${err.message}; it stays owed`);
-        break;
+        stop = true;
+        return;
       }
-      if (err instanceof RateLimitedError) {
-        rateLimited = true;
-        console.warn(`[committees] ${err.message}; the walk stops, and no failure is counted`);
-        break;
+      const bill = bills[next++]!;
+      // The stamp is the time the walk STARTED: a /api/sync write that lands while
+      // this fetch is in flight stamps a later changed_at, so the bill stays owed.
+      const walkedAt = new Date().toISOString();
+      billsProcessed++;
+      try {
+        const data = await fetchBillCommittees(bill, opts.hooks, deadline, opts.billTimeoutMs);
+        const rows = await upsertCommitteeBills(bill, data, walkedAt);
+        rowsUpserted += rows;
+        billsWalked++;
+      } catch (err) {
+        if (err instanceof WalkDeadlineError) {
+          deadlineHit = true;
+          stop = true;
+          billsProcessed--;
+          console.warn(`[committees] ${err.message}; it stays owed`);
+          return;
+        }
+        if (err instanceof RateLimitedError) {
+          rateLimited = true;
+          stop = true;
+          console.warn(`[committees] ${err.message}; the walk stops, and no failure is counted`);
+          return;
+        }
+        if (err instanceof WalkAuthError) {
+          authFailed = true;
+          stop = true;
+          billsProcessed--;
+          console.warn(`[committees] ${err.message}; the walk stops, and no failure is counted`);
+          return;
+        }
+        fetchErrors++;
+        if (failedIds.length < 20) failedIds.push(bill.id);
+        console.warn(`[committees] bill ${bill.id} fetch failed:`, err instanceof Error ? err.message : err);
+        if (err instanceof WalkTimeoutError) timedOut++;
+        else if (opts.countFailures !== false) toCharge.push(bill.id);
       }
-      if (err instanceof WalkAuthError) {
-        authFailed = true;
-        billsProcessed--;
-        console.warn(`[committees] ${err.message}; the walk stops, and no failure is counted`);
-        break;
-      }
-      fetchErrors++;
-      if (failedIds.length < 20) failedIds.push(bill.id);
-      console.warn(`[committees] bill ${bill.id} fetch failed:`, err instanceof Error ? err.message : err);
-      if (opts.countFailures !== false) toCharge.push(bill.id);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, opts.concurrency ?? 1) }, worker));
   const outage = billsWalked === 0 && fetchErrors >= OUTAGE_MIN_FAILURES;
   if (outage) {
     console.warn(`[committees] ${fetchErrors} bill fetches failed and none walked: an outage, and no failure is counted`);
@@ -450,6 +498,7 @@ export async function syncCommitteeBills(
     authFailed,
     outage,
     fetchErrors,
+    timedOut,
     failed: { count: fetchErrors, ids: failedIds },
     remaining: backlog.remaining,
     gaveUp: backlog.gaveUp,
@@ -505,7 +554,7 @@ export type CommitteeMembersResult = {
 };
 
 export async function syncCommitteeMembers(): Promise<CommitteeMembersResult> {
-  const res = await fetch(MEMBERSHIP_YAML_URL, { signal: AbortSignal.timeout(PER_BILL_HTTP_TIMEOUT_MS) });
+  const res = await fetch(MEMBERSHIP_YAML_URL, { signal: AbortSignal.timeout(MEMBERS_HTTP_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`committee-membership-current.yaml HTTP ${res.status}`);
   const body = await res.text();
   const parsed = yaml.load(body) as Record<string, YamlMember[]> | undefined;

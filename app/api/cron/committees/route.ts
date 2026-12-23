@@ -19,10 +19,12 @@
 //    last walk (`committees_walked_at` against `changed_at`), fetching every
 //    page of `/bill/{congress}/{type}/{number}/committees`. A bill is stamped
 //    only when its rows land; a failed fetch leaves it selected, and five
-//    running set it aside, named in the payload's `gaveUp`. Time-budgeted: stops
-//    starting new bills 240s after the route starts, and a fetch in flight then is
-//    cut 3s later (HO 756). The fill of every never-walked bill is
-//    `npm run repair:committee-bills`.
+//    running set it aside, named in the payload's `gaveUp`. Since HO 856 six
+//    bills are in flight at once (`WALK_CONCURRENCY`), a bill's fetch has 20s,
+//    and one that runs out that clock counts in `fetchErrors` and `timedOut`
+//    and never as a failed walk. Time-budgeted: stops starting new bills 240s
+//    after the route starts, and a fetch in flight then is cut 3s later (HO 756).
+//    The fill of every never-walked bill is `npm run repair:committee-bills`.
 //
 // The committee-meetings step HO 263 folded in after the bills step moved to
 // its own route, /api/cron/committee-meetings (HO 754).
@@ -37,6 +39,7 @@ import { expireTag } from "@/lib/cache/expire-tag";
 import { NextResponse } from "next/server";
 import {
   GIVE_UP_AT,
+  WALK_CONCURRENCY,
   syncCommitteeBills,
   syncCommitteeMembers,
   syncCommitteesList,
@@ -106,6 +109,7 @@ async function handle(request: Request) {
     const t3 = Date.now();
     const bills = await syncCommitteeBills({
       deadlineMs: routeStart + BILLS_BUDGET_MS,
+      concurrency: WALK_CONCURRENCY, // HO 856
     });
     timings.bills = Date.now() - t3;
     // HO 756 (review): with the list step failing alone, an outage or a rejected key no
@@ -134,7 +138,7 @@ async function handle(request: Request) {
       }
     }
     console.log(
-      `[committees] bills: processed=${bills.billsProcessed} walked=${bills.billsWalked} rows=${bills.rowsUpserted} remaining=${bills.remaining} failed=${bills.failed.count}${bills.failed.ids.length ? ` (${bills.failed.ids.join(",")})` : ""} gaveUp=${bills.gaveUp.count} deadlineHit=${bills.deadlineHit} capHit=${bills.capHit} rateLimited=${bills.rateLimited}`,
+      `[committees] bills: processed=${bills.billsProcessed} walked=${bills.billsWalked} rows=${bills.rowsUpserted} remaining=${bills.remaining} failed=${bills.failed.count}${bills.failed.ids.length ? ` (${bills.failed.ids.join(",")})` : ""} timedOut=${bills.timedOut} gaveUp=${bills.gaveUp.count} deadlineHit=${bills.deadlineHit} capHit=${bills.capHit} rateLimited=${bills.rateLimited}`,
     );
 
     expireTag("committees");
@@ -166,8 +170,11 @@ async function handle(request: Request) {
         `membership YAML codes not in committees (Congress.gov's list as last stored): ${members.unknownCommittees.length} (${members.unknownCommittees.slice(0, 3).join(", ")}${members.unknownCommittees.length > 3 ? ", …" : ""})`,
       );
     }
+    // HO 856: the timeouts in parentheses, left off at 0. The digest's warningName cuts at
+    // the first colon and warningCount reads the 17 after it (lib/watchdog-digest.ts), so
+    // `bill committee fetch errors: 17 (15 timed out)` keeps its name and its count.
     if (bills.fetchErrors > 0) {
-      parts.push(`bill committee fetch errors: ${bills.fetchErrors}`);
+      parts.push(`bill committee fetch errors: ${bills.fetchErrors}${bills.timedOut ? ` (${bills.timedOut} timed out)` : ""}`);
     }
     // HO 753: a bill set aside after GIVE_UP_AT failed walks is visible here, not silent.
     if (bills.gaveUp.count > 0) {
