@@ -22,49 +22,51 @@
 //     unanimous consent (a residual on both maps), a cloture vote, a null text, and
 //     the review's sequential referral;
 //   - HO 853's three built texts and its two built guards on the residual test,
-//     each named at its comment below;
-//   - HO 854's two built texts: a motion to reconsider a vote by which a
-//     nomination was not confirmed, tabled, and a referral to "the Senate
-//     Committee on Finance", a phrasing the map doesn't read;
+//     and HO 854's two built texts, each named at its comment below;
+//   - HO 855's six built texts: tabled motions to reconsider a cloture vote and a
+//     discharge vote, two texts that open on "Received in the Senate" and go on,
+//     "Received in the House.", and "Received in the Senate." with a space on each
+//     side;
 //   - HO 851's 23 groups with their counts (Dec 20), which read the same on both
 //     maps: no residual on either, and 193 rows moved from the dispositions they
 //     were stored under.
 //
-// HO 854 moves three. HO 853's joint referral reads `referred` (`received` on the
-// base, which its referral clause kept out of the residual), the tabled reconsider
-// a residual `received` (`confirmed`), and the referral to "the Senate Committee" a
-// residual `received` (`received` with no residual). HO 853's six moved cases hold
-// on both maps now, and its lead-anchor guard holds on both and guards the anchor
-// as before.
+// HO 855 moves four. The cloture vote's tabled reconsider reads `calendar`
+// (`confirmed` on the base), the discharge vote's a residual `received`
+// (`confirmed`), and the two texts going on past the lead, a referral to "the
+// Senate Committee on Finance" and "held at the desk", a residual `received`
+// (`received` with no residual). HO 854's three moved cases hold on both maps now.
+// Two more hold on both and pin what the new lead keeps: "Received in the House."
+// is a residual on each, which pins "in the Senate", and the spaced lead is the
+// lead on each, which pins the trim.
 //
-// THE CONTROL: each case also runs against the map and test they replace, 7ebe1b2's
-// (HO 853's), copied below verbatim but for their comments. A moved case passes only
+// THE CONTROL: each case also runs against the map and test they replace, 6163c26's
+// (HO 854's), copied below verbatim but for their comments. A moved case passes only
 // if it holds here AND fails there; every other case must hold on both.
 //
 //   npm run check:nominations
 import { computeNominationDisposition, isDispositionResidual, type NominationDisposition } from "../lib/nominations-sync";
 
-// ── 7ebe1b2's map and test (lib/nominations-sync.ts:84-116 and :124-130) ───────
+// ── 6163c26's map and test (lib/nominations-sync.ts:89-125 and :138-143) ───────
 function baseDisposition(text: string | null): NominationDisposition {
   if (!text) return "received";
   const t = text.toLowerCase();
   if (/(?<!not )\bconfirmed\b/.test(t)) return "confirmed";
   if (/\bdisapproved\b|\bnomination (was )?rejected\b/.test(t)) return "rejected";
-  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t)) return "confirmed";
+  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t) && !/\bnot confirmed\b/.test(t)) return "confirmed";
   if (/returned to the president/.test(t)) return "returned";
   if (/\bwithdraw(n|al)\b/.test(t) && !/\bmotion\b/.test(t)) return "withdrawn";
   if (/executive calendar|\bconsidered by senate\b|\bcloture\b|unanimous consent agreement/.test(t)) return "calendar";
   if (/ordered.*reported|(?<!when )reported by/.test(t)) return "reported";
   if (/hearings held/.test(t)) return "hearings";
-  if (/referred (sequentially )?to the committee/.test(t)) return "referred";
+  if (/referred (jointly |sequentially )?to the committee/.test(t)) return "referred";
   return "received";
 }
 const BASE_LEAD_RE = /^received in the senate/;
-const BASE_REFERRAL_RE = /\breferred\b/;
 function baseResidual(disp: NominationDisposition, text: string | null): boolean {
   if (disp !== "received" || !text) return false;
   const t = text.trim().toLowerCase();
-  return !BASE_LEAD_RE.test(t) && !BASE_REFERRAL_RE.test(t);
+  return !BASE_LEAD_RE.test(t);
 }
 
 type Case = { source: string; text: string | null; want: NominationDisposition; residual: boolean; moved: boolean };
@@ -129,16 +131,27 @@ const CASES: Case[] = [
   { source: "built (HO 853)", text: "Motion to reconsider the vote by which the nomination was not confirmed entered in Senate.", want: "received", residual: true, moved: false },
   { source: "built (HO 853)", text: "Motion to reconsider the vote by which the nomination was disapproved laid on the table by Unanimous Consent.", want: "rejected", residual: false, moved: false },
   { source: "built (HO 853)", text: "Nomination rejected by the Senate by Yea-Nay Vote. 45 - 55. Record Vote Number: 340.", want: "rejected", residual: false, moved: false },
-  // HO 853's two guards on the residual test. The first, a joint referral, moves here: HO 854's map reads it
-  // `referred`, and the base `received`, which its referral clause kept out of the residual. The second holds on
-  // both maps: a test with its lead unanchored (or 6b0e440's `received` anywhere) passes it by.
-  { source: "built (HO 853)", text: "Nomination referred jointly to the Committees on Finance and Foreign Relations.", want: "referred", residual: false, moved: true },
+  // HO 853's two guards on the residual test. The first, a joint referral, moved at HO 854, whose map reads it
+  // `referred` where HO 853's read `received`, and it holds on both maps now. The second holds on both maps: a test
+  // with its lead unanchored (or 6b0e440's `received` anywhere) passes it by.
+  { source: "built (HO 853)", text: "Nomination referred jointly to the Committees on Finance and Foreign Relations.", want: "referred", residual: false, moved: false },
   { source: "built (HO 853)", text: "Committee on Foreign Relations discharged by Unanimous Consent; nomination received in the Senate.", want: "received", residual: true, moved: false },
   // HO 854's two, built. A tabled reconsider of a vote by which the nomination was not confirmed passes the
-  // reconsider test by and lands in the residual; and a referral the map doesn't read, which the base's referral
-  // clause kept out of the residual, now counts.
-  { source: "built (HO 854)", text: "Motion to reconsider the vote by which the nomination was not confirmed laid on the table by Unanimous Consent.", want: "received", residual: true, moved: true },
-  { source: "built (HO 854)", text: "Referred to the Senate Committee on Finance.", want: "received", residual: true, moved: true },
+  // reconsider test by and lands in the residual; and a referral the map doesn't read, which HO 853's referral
+  // clause kept out of the residual, counts. Both moved at HO 854 and hold on both maps now.
+  { source: "built (HO 854)", text: "Motion to reconsider the vote by which the nomination was not confirmed laid on the table by Unanimous Consent.", want: "received", residual: true, moved: false },
+  { source: "built (HO 854)", text: "Referred to the Senate Committee on Finance.", want: "received", residual: true, moved: false },
+  // HO 855's six, built. A tabled reconsider of a cloture vote reads `calendar` at the floor test, and one of a
+  // discharge vote lands in the residual, both `confirmed` on the base. Two texts that open on the lead and go on
+  // count in the residual, where the base's lead, opening on "Received in the Senate", kept them out. Two hold on
+  // both maps: the House's lead is a residual on each, and the Senate's lead with a space on each side is the lead
+  // on each after the trim.
+  { source: "built (HO 855)", text: "Motion to reconsider the vote by which cloture was invoked on the nomination tabled in Senate by Yea-Nay Vote. 52 - 46. Record Vote Number: 341.", want: "calendar", residual: false, moved: true },
+  { source: "built (HO 855)", text: "Motion to reconsider the vote by which the motion to discharge the Committee on Finance was agreed to laid on the table by Unanimous Consent.", want: "received", residual: true, moved: true },
+  { source: "built (HO 855)", text: "Received in the Senate and referred to the Senate Committee on Finance.", want: "received", residual: true, moved: true },
+  { source: "built (HO 855)", text: "Received in the Senate and held at the desk.", want: "received", residual: true, moved: true },
+  { source: "built (HO 855)", text: "Received in the House.", want: "received", residual: true, moved: false },
+  { source: "built (HO 855)", text: " Received in the Senate. ", want: "received", residual: false, moved: false },
 ];
 
 // HO 851's 23 groups of the 119th, as its census phrased and counted them on Dec 20 (2,485 rows), with the
