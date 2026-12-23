@@ -14,13 +14,18 @@
 // set it aside, so one detail that never answers cannot hold the queue. A run that reads
 // no list page at all records `error`. `npm run sync:meetings` runs the same function with
 // no deadline.
+// HO 856: a chamber whose list read short with no list error on this run and on the last
+// `success` run too (shortTwice, lib/meetings-sync.ts) adds a warning, `meetings list short
+// on two runs running: house (1673 of 1674)`. One short read stays silent: 9 of 171 runs
+// read one, and no two ran in a row.
 //
 // Schedule: `50 */12 * * *` (vercel.json), 45 minutes after the committees route's
 // 00:05 and 12:05 runs (it runs every 6h at :05 since HO 756).
 import { expireTag } from "@/lib/cache/expire-tag";
 import { NextResponse } from "next/server";
 import { wrapCronRoute } from "@/lib/cron-log";
-import { GIVE_UP_AT, syncMeetings } from "@/lib/meetings-sync";
+import { getDb } from "@/lib/db";
+import { GIVE_UP_AT, shortTwice, syncMeetings, type ListReading } from "@/lib/meetings-sync";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -53,6 +58,34 @@ async function handle(request: Request) {
 
   const result = await wrapCronRoute("/api/cron/committee-meetings", async () => {
     const routeStart = Date.now();
+    // HO 856: the last `success` run's lists, read before this run's, on
+    // idx_cron_runs_route_started. This run's own row reads `running` until it ends. A
+    // failed read logs a warning and adds nothing. So does a row whose `listErrors` isn't a
+    // list of strings, since shortTwice throws on one outside this try and every later run
+    // reads the same row (HO 856's review).
+    let previous: ListReading = null;
+    try {
+      const rs = await getDb().execute({
+        sql: `SELECT json_extract(payload, '$.payload.pages') AS pages,
+                     json_extract(payload, '$.payload.listComplete') AS list_complete,
+                     json_extract(payload, '$.payload.listErrors') AS list_errors
+              FROM cron_runs INDEXED BY idx_cron_runs_route_started
+              WHERE route = ? AND status = 'success'
+              ORDER BY started_at DESC LIMIT 1`,
+        args: ["/api/cron/committee-meetings"],
+      });
+      const row = rs.rows[0];
+      if (row) {
+        const parse = (v: unknown) => (v == null ? undefined : JSON.parse(String(v)));
+        const listErrors = parse(row.list_errors);
+        if (listErrors !== undefined && !(Array.isArray(listErrors) && listErrors.every((e) => typeof e === "string"))) {
+          throw new Error("its listErrors isn't a list of strings");
+        }
+        previous = { pages: parse(row.pages), listComplete: parse(row.list_complete), listErrors };
+      }
+    } catch (err) {
+      console.warn("[meetings] the last run's lists could not be read (non-fatal):", err instanceof Error ? err.message : err);
+    }
     const meetings = await syncMeetings({ deadlineMs: routeStart + MEETINGS_BUDGET_MS });
 
     console.log(
@@ -72,6 +105,10 @@ async function handle(request: Request) {
     }
     if (meetings.listErrors.length > 0) {
       parts.push(`meetings list read failed: ${meetings.listErrors.join("; ")}`);
+    }
+    const twice = shortTwice(previous, meetings);
+    if (twice.length > 0) {
+      parts.push(`meetings list short on two runs running: ${twice.map((c) => `${c} (${meetings.listSize[c]} of ${meetings.listCount[c] ?? "?"})`).join(", ")}`);
     }
     if (meetings.absent.refused.length > 0) {
       parts.push(`absent stamp refused: ${meetings.absent.refused.join("; ")}`);

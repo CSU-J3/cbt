@@ -439,6 +439,21 @@ export type SyncMeetingsOptions = {
   perTickLimit?: number; // hard cap on detail attempts per run (default ~corpus)
 };
 
+// HO 856: the chambers whose list was read with no list error and still isn't complete:
+// a page read, `listComplete` false, and nothing in `listErrors` for the chamber (a
+// deadline stop or a failed page names one there). The absent stamp skips such a chamber,
+// so a list short on every run would stop the stamp. One short read is ordinary: 9 of the
+// 171 success runs from Sep 28 to Dec 22 read one, and no two ran in a row (HO 856's read
+// before it). So /api/cron/committee-meetings warns on a chamber short on two runs running.
+export type ListReading = { pages?: Partial<Record<Chamber, number>>; listComplete?: Partial<Record<Chamber, boolean>>; listErrors?: string[] } | null;
+export function shortLists(r: ListReading): Chamber[] {
+  return CHAMBERS.filter((c) => (r?.pages?.[c] ?? 0) > 0 && r?.listComplete?.[c] === false && !(r?.listErrors ?? []).some((e) => e.startsWith(`${c}:`)));
+}
+export function shortTwice(previous: ListReading, current: ListReading): Chamber[] {
+  const before = shortLists(previous);
+  return shortLists(current).filter((c) => before.includes(c));
+}
+
 export async function syncMeetings(
   opts: SyncMeetingsOptions = {},
 ): Promise<MeetingsSyncResult> {
