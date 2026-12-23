@@ -4,6 +4,20 @@
 //                                                rate limit with ONE GET, write nothing
 //                                                (exit 2 if that GET does not answer 200)
 //   npm run repair:committee-bills -- --write    walk every owed bill, paced under the limit
+//   npm run repair:committee-bills -- --release  HO 856: list every owed bill set aside at
+//                                                GIVE_UP_AT failed walks or more, with its
+//                                                failures and stamps, and write nothing
+//   npm run repair:committee-bills -- --release --write
+//                                                set those bills' committee_walk_failures to 0,
+//                                                each on its id and the count the list read,
+//                                                print rowsAffected and read the list again
+//
+// HO 856: `--release` never walks a bill and makes no GET. A set-aside bill came back only
+// on its next update_date change. Every fetch failure in the runtime logs of the four runs
+// from 11:05 PM MT Dec 21 to 5:05 PM Dec 22 was the walk's own 8 s abort, each one charged,
+// and since HO 856 a fetch that runs out its own clock charges nothing. The cron walks a
+// released bill on its next tick, and a released bill whose walk keeps failing on an HTTP or
+// network error is set aside again.
 //
 // It is the cron's own walk, `syncCommitteeBills` from lib/committees-sync.ts, with no
 // deadline, run round after round until nothing is owed. So it writes only what a
@@ -21,7 +35,8 @@
 // which nothing lands stops the run: exit 4, an outage or a bad key, and a rerun
 // resumes. When earlier rounds walked and only bills that already failed in this run
 // are left, it ends with exit 5 and names them: they fail on every walk, a rerun will
-// not clear them, and the cron counts their failures and sets them aside. Run it outside the committees
+// not clear them, and the cron counts their HTTP and network failures and sets them aside (a
+// timeout charges nothing since HO 856). Run it outside the committees
 // cron's ticks (00:05, 06:05, 12:05 and 18:05 UTC since HO 756, each up to about five
 // minutes): the two walks would pick the same bills and share the key's hour.
 import "dotenv/config";
@@ -109,8 +124,58 @@ async function probeRate(): Promise<{ status: number | null; text: string }> {
   return { status: res.status, text: `HTTP ${res.status}; X-RateLimit-Limit ${l}, X-RateLimit-Remaining ${r ?? "absent"}; the write would start at one request per ${gap} ms (${Math.round(MARGIN * 100)}% of the hourly limit)` };
 }
 
+// HO 856: the bills set aside, as readCommitteeWalkBacklog (lib/committees-sync.ts) counts
+// `gaveUp`: owed, of the current Congress, with committees.count > 0, at GIVE_UP_AT failed
+// walks or more. Every one is listed, past the backlog's 20 ids.
+async function setAside(): Promise<{ id: string; failures: number; updateDate: string | null; changedAt: string | null; walkedAt: string | null }[]> {
+  const rs = await getDb().execute({
+    sql: `SELECT id, committee_walk_failures AS failures, update_date, changed_at, committees_walked_at
+          FROM bills
+          WHERE congress = ? AND (committees_walked_at IS NULL OR committees_walked_at < changed_at)
+            AND COALESCE(committee_walk_failures, 0) >= ?
+            AND json_extract(raw_json, '$.committees.count') > 0
+          ORDER BY id`,
+    args: [getCurrentCongress(), GIVE_UP_AT],
+  });
+  return rs.rows.map((r) => ({
+    id: String(r.id),
+    failures: Number(r.failures),
+    updateDate: r.update_date == null ? null : String(r.update_date),
+    changedAt: r.changed_at == null ? null : String(r.changed_at),
+    walkedAt: r.committees_walked_at == null ? null : String(r.committees_walked_at),
+  }));
+}
+
+async function release(write: boolean): Promise<void> {
+  say(`=== repair:committee-bills --release · ${write ? "WRITE" : "dry run, writes nothing"} · ${new Date().toISOString()} · no walk and no GET ===`);
+  const list = await setAside();
+  say(`set aside after ${GIVE_UP_AT} failed walks: ${list.length}`);
+  for (const b of list) say(`  ${b.id} failures ${b.failures} · update_date ${b.updateDate} · changed_at ${b.changedAt} · committees_walked_at ${b.walkedAt}`);
+  if (!write) {
+    say(list.length ? "Nothing was written; --release --write sets their failures to 0." : "Nothing to release.");
+    return;
+  }
+  if (!list.length) {
+    say("Nothing to release, so nothing was written.");
+    return;
+  }
+  // Each on its id and the count the list read, so a bill the cron charged again since the
+  // read is left as it is.
+  const rs = await getDb().batch(
+    list.map((b) => ({ sql: "UPDATE bills SET committee_walk_failures = 0 WHERE id = ? AND committee_walk_failures = ?", args: [b.id, b.failures] })),
+    "write",
+  );
+  say(`released: rowsAffected ${rs.reduce((a, r) => a + r.rowsAffected, 0)} of ${list.length}`);
+  const after = await setAside();
+  say(`set aside after ${GIVE_UP_AT} failed walks, read again: ${after.length}${after.length ? ` (${after.map((b) => b.id).join(", ")})` : ""}`);
+}
+
 async function main() {
   const write = process.argv.includes("--write");
+  if (process.argv.includes("--release")) {
+    await release(write);
+    return;
+  }
   const url = process.env.TURSO_DATABASE_URL ?? "";
   const h = new Date().getUTCHours(), m = new Date().getUTCMinutes();
   say(`=== repair:committee-bills · ${write ? "WRITE" : "dry run, writes nothing"} · ${new Date().toISOString()} · database ${url.split(":")[0]}: ===`);
@@ -157,7 +222,7 @@ async function main() {
     if (r.remaining === 0 || r.billsProcessed === 0) break;
   }
   const st = pacer.stats();
-  say(`done: walked ${tot.walked} · failed ${tot.failed} · rows ${tot.rows} · ${st.requests} requests in ${Math.round((Date.now() - t0) / 1000)}s · smallest gap ${st.minGap ?? "n/a"} ms · still owed ${last.remaining} · set aside ${last.gaveUp.count}${last.gaveUp.ids.length ? ` (${last.gaveUp.ids.join(", ")})` : ""}${stopped ? ` · STOPPED on ${stopped}; rerun to resume` : ""}${stuck ? ` · ${stuck.length} bill(s) failed on every try this run (${stuck.join(", ")}); nothing counted, a rerun will not clear them, the cron retries them and sets them aside after ${GIVE_UP_AT} failed ticks` : ""}`);
+  say(`done: walked ${tot.walked} · failed ${tot.failed} · rows ${tot.rows} · ${st.requests} requests in ${Math.round((Date.now() - t0) / 1000)}s · smallest gap ${st.minGap ?? "n/a"} ms · still owed ${last.remaining} · set aside ${last.gaveUp.count}${last.gaveUp.ids.length ? ` (${last.gaveUp.ids.join(", ")})` : ""}${stopped ? ` · STOPPED on ${stopped}; rerun to resume` : ""}${stuck ? ` · ${stuck.length} bill(s) failed on every try this run (${stuck.join(", ")}); nothing counted, a rerun will not clear them, the cron retries them and sets one aside after ${GIVE_UP_AT} failed ticks on an HTTP or network error, a timeout charging nothing` : ""}`);
   process.exitCode = stopped ? (stopped.startsWith("a 429") ? 3 : 4) : stuck ? 5 : 0;
 }
 
