@@ -75,6 +75,10 @@ interface ListResponse {
 // confirmed" falls to the residual; "Nomination referred jointly to the Committees
 // on …" reads `referred`; and the residual counts a `received` on any text that
 // doesn't open on "Received in the Senate".
+// HO 855: a tabled motion to reconsider a cloture vote reads `calendar`, and one
+// of a discharge vote falls to the residual; and the residual counts a `received`
+// on any text that isn't "Received in the Senate" alone, with or without its
+// period.
 export type NominationDisposition =
   | "confirmed"
   | "returned"
@@ -103,10 +107,15 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // Senator Thune to reconsider tabled in Senate…"), and one naming a disapproval
   // reads `rejected` above first. HO 854: one naming the vote by which a nomination
   // was "not confirmed" passes this test by and, with no other reading, lands at
-  // `received`, where the residual counts it. Require `reconsider` so a bare
-  // "motion to table [the nomination]" (a different, negative outcome) can't match
-  // (HO 456).
-  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t) && !/\bnot confirmed\b/.test(t)) return "confirmed";
+  // `received`, where the residual counts it. HO 855: so do one naming cloture and
+  // one naming a discharge, two votes on a nomination that confirm no one. Cloture
+  // leaves the nomination on the floor, so a cloture vote's tabled reconsider reads
+  // `calendar` at the floor test below. A discharge moves it out of committee, and
+  // with no other reading its tabled reconsider lands at `received`, in the
+  // residual beside a discharge by unanimous consent. Require `reconsider` so a
+  // bare "motion to table [the nomination]" (a different, negative outcome) can't
+  // match (HO 456).
+  if (/reconsider/.test(t) && /(tabled|laid on the table)/.test(t) && !/\b(not confirmed|cloture|discharged?)\b/.test(t)) return "confirmed";
   if (/returned to the president/.test(t)) return "returned";
   // HO 852: "withdrawal" too. A text naming a motion stays out: a cloture motion
   // can be withdrawn, and that leaves the nomination on the floor.
@@ -121,7 +130,7 @@ export function computeNominationDisposition(text: string | null): NominationDis
   // HO 853: "Referred sequentially to the Committee on …" too. HO 854: and a joint
   // referral, "Nomination referred jointly to the Committees on …".
   if (/referred (jointly |sequentially )?to the committee/.test(t)) return "referred";
-  return "received"; // "received in the senate and referred" lead / anything unmatched
+  return "received"; // the lead, "Received in the Senate" alone (HO 855), or anything unmatched, a residual
 }
 
 // A `received` result on NON-null text that ISN'T a received lead is a
@@ -133,9 +142,14 @@ export function computeNominationDisposition(text: string | null): NominationDis
 // HO 854: the referral clause went. It passed by every referral the map misses
 // (HO 852's HALT paste found "Referred sequentially to the Committee on Finance."
 // at `received` and out of the count), and a referral the map reads is `referred`.
-// So a `received` counts on any text that doesn't open on "Received in the Senate",
-// and the nightly warning names the next referral phrasing the map doesn't know.
-const RECEIVED_LEAD_RE = /^received in the senate/;
+// So a `received` counts on any text that isn't the lead, and the nightly warning
+// names the next referral phrasing the map doesn't know.
+// HO 855: the lead is the whole text, "Received in the Senate" with or without its
+// period, after the trim. A text that opens on it and goes on ("Received in the
+// Senate and referred to the Senate Committee on Finance.", "…and held at the
+// desk.") says something the map didn't read, so it counts. Opening on the lead was
+// enough before, which kept those texts out (HO 854's review).
+const RECEIVED_LEAD_RE = /^received in the senate\.?$/;
 export function isDispositionResidual(disp: NominationDisposition, text: string | null): boolean {
   if (disp !== "received" || !text) return false;
   const t = text.trim().toLowerCase();
