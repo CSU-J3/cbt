@@ -541,7 +541,7 @@ async function congress(): Promise<void> {
 
 // ---- census (§ 4) ------------------------------------------------------------------------------------------------
 async function census(): Promise<void> {
-  const { computeNominationDisposition } = await import("../../lib/nominations-sync");
+  const { computeNominationDisposition, isDispositionResidual } = await import("../../lib/nominations-sync");
   const rowsF = readRows();
   const got = await q("SELECT id, disposition, latest_action_text, latest_action_date, ingested_at FROM nominations WHERE congress = 119 ORDER BY id");
   type C = { id: string; stored: string; computed: string; text: string | null; date: string | null; ingested: string | null; cls: string; phrasing: string };
@@ -550,7 +550,10 @@ async function census(): Promise<void> {
   const rows: C[] = got.map((r) => {
     const text = r.latest_action_text == null ? null : String(r.latest_action_text);
     const computed = computeNominationDisposition(text);
-    const cls = text == null || text === "" ? "none" : computed !== "received" ? "mapped" : /received|referred/i.test(text) ? "lead" : "residual";
+    // HO 855: a `received` row is a residual by the map's own test, the one the sync counts, where the census had
+    // its own /received|referred/i and called "Referred to the Senate Committee on Finance." a lead. The counts in
+    // docs/probes/851-congress-slowdown.md § D (and its .json) are the old class's, read Dec 20.
+    const cls = text == null || text === "" ? "none" : computed !== "received" ? "mapped" : isDispositionResidual(computed, text) ? "residual" : "lead";
     return { id: String(r.id), stored: String(r.disposition), computed, text, date: r.latest_action_date == null ? null : String(r.latest_action_date), ingested: r.ingested_at == null ? null : String(r.ingested_at), cls, phrasing: phrase(text) };
   });
   const classes: Record<string, number> = {};
