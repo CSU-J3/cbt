@@ -291,7 +291,9 @@ const statements = [
   // frontier, owed a detail fetch. runSync's listing writes it (a row already
   // queued keeps its enqueued_at and takes the later list day), its drain
   // deletes it once the detail is upserted, and the third failed fetch deletes
-  // it too, named in the tick's stats. `source` keeps a pass run from the box
+  // it too, named in the tick's stats and, since HO 857, in a warning on the
+  // run's row. A fetch that runs out its clock, a 429 and an outage charge no
+  // attempt since HO 857. `source` keeps a pass run from the box
   // ('backfill') out of the cron's drain ('live'); a live listing that names a
   // backfill row takes it over, so the cron drains it first.
   `CREATE TABLE IF NOT EXISTS sync_queue (

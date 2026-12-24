@@ -5,7 +5,9 @@
 // list the frontier moves to the instant the listing began, less a 15-minute margin; a listing cut by the deadline or
 // by a failed page leaves the frontier where it was, and the next tick lists from there again. Then the tick drains
 // the queue first in, first out: each bill's detail fetched and upserted, its row deleted. A failed fetch charges
-// the row an attempt and leaves it for the next tick; the third drops it, named in the stats.
+// the row an attempt and leaves it for the next tick; the third drops it, named in the stats. HO 857: the cron's
+// drain keeps six bills in flight on a 20 s clock each. A fetch that runs out that clock is counted and charges
+// nothing, and a 429 past fetchJson's waits or an outage charges nothing either.
 //
 // Nothing on this path compares a listed date with a stored one. The list prints both dates as a bare day (HO 788 read
 // 58,557 entries, none with a time), `fromDateTime` filters on updateDateIncludingText to the second, and the detail
@@ -61,7 +63,7 @@ const FRONTIER_MARGIN_MS = 15 * 60_000;
 // HO 790: the daily wide listing reaches this far behind the frontier.
 const WIDE_WINDOW_MS = 48 * 60 * 60_000;
 // HO 790: queue rows read per drain round, failed fetches a row may take before it's dropped, and the dropped ids
-// a tick's stats carry.
+// a tick's stats carry. HO 857: a fetch that runs out its clock isn't a failed fetch here, so it never drops a row.
 const DRAIN_BATCH = 500;
 const MAX_ATTEMPTS = 3;
 const DROPPED_CAP = 50;
@@ -72,10 +74,17 @@ const TAIL_KEY = "bills_tail_frontier";
 const TAIL_DAYS = 21;
 // HO 840: the tail's daily look-back, its own stamp (the tail's bills_wide_at).
 const TAIL_WIDE_KEY = "bills_tail_wide_at";
-// HO 116: hard wall-clock cap per detail fetch. Cheap insurance — observed
-// p95 was 127ms locally — but mirrors the HO 115 summarize pattern so a
-// future hung Congress.gov call can't burn the cron tick.
-const PER_DETAIL_TIMEOUT_MS = 15_000;
+// HO 116: hard wall-clock cap per detail fetch, the HO 115 summarize pattern, so a hung Congress.gov call can't burn
+// the cron tick. It read 15 s until HO 857, which set 20 s, committees' bill clock since HO 856: the 30 sync runs from
+// Dec 17 MT failed 76 fetches, every one on this abort, and none of them dropped a row.
+const PER_DETAIL_TIMEOUT_MS = 20_000;
+// HO 857: the cron's drain keeps this many bills in flight, committees' WALK_CONCURRENCY. One at a time, the five runs
+// from 11 AM MT Dec 23 each stopped on the budget, upserting 115 to 483. A pass from the box passes none and keeps
+// one, so its reset cap stays exact.
+export const DRAIN_CONCURRENCY = 6;
+// HO 857: this many failed fetches with none landed is an outage, and the drain charges nothing (lib/committees-sync.ts's
+// OUTAGE_MIN_FAILURES). Six workers in a bad hour could charge a whole queue, and three such runs would drop it.
+const OUTAGE_MIN_FAILURES = 3;
 
 type LatestAction = { actionDate?: string; text?: string };
 type Sponsor = {
@@ -131,7 +140,8 @@ export type SyncStats = {
   skipped: number;
   failed: number;
   // HO 116: detail fetches killed by the per-bill AbortController. Subset of
-  // `failed`. Defensive metric — measured p95 is 127ms, so this is usually 0.
+  // `failed`. HO 857: 22 of the 30 runs from Dec 17 MT counted some, 76 in all, on the 15s
+  // clock one bill at a time. Since HO 857 such a fetch charges no attempt, and its row stays queued.
   timedOut: number;
   // HO 116: did the tick stop because deadlineMs was reached? Since HO 790 that
   // can happen in the listing (before a page) or in the drain (before a bill).
@@ -159,6 +169,10 @@ export type SyncStats = {
   // HO 790: rows deleted on their third failed fetch: the first 50 ids, and the count.
   dropped: string[];
   droppedCount: number;
+  // HO 857: the drain stopped starting bills on a 429 past fetchJson's three waits; and OUTAGE_MIN_FAILURES or more
+  // fetches failed with none landed. Neither charges an attempt.
+  rateLimited: boolean;
+  outage: boolean;
   // HO 790: the daily wide listing ran this tick, and reached the end of the list (which writes bills_wide_at).
   wide: boolean;
   wideComplete: boolean;
@@ -204,6 +218,10 @@ function effectiveUpdate(b: { updateDateIncludingText?: string; updateDate?: str
   return b.updateDateIncludingText ?? b.updateDate;
 }
 
+// HO 857: a 429 past fetchJson's three waits. The key's hourly allowance is spent, which no bill caused, so the drain
+// stops starting bills and charges none. A list page that meets one fails as before, with the same message.
+class SyncRateLimitedError extends Error {}
+
 async function fetchJson<T>(
   url: string,
   signal?: AbortSignal,
@@ -221,7 +239,9 @@ async function fetchJson<T>(
   }
   if (!res.ok) {
     const body = await res.text();
-    throw fetchError(url, res.status, body);
+    const err = fetchError(url, res.status, body);
+    if (res.status === 429) throw new SyncRateLimitedError(err.message);
+    throw err;
   }
   return (await res.json()) as T;
 }
@@ -537,9 +557,11 @@ export type RunSyncOptions = {
   fromDateTime?: string;
   /**
    * HO 116: absolute epoch-millis past which runSync stops *starting* new
-   * work: checked before each list page and before each queued bill. The 15s
-   * per-detail AbortController bounds the in-flight bill on top of this,
-   * mirroring runSummarize's pattern. HO 790: the route passes
+   * work: checked before each list page and before each queued bill. The
+   * per-detail AbortController bounds each bill's fetch in flight on top of
+   * this, mirroring runSummarize's pattern: 15s until HO 857, 20s since, with
+   * six bills in flight on the cron. A bill's store writes after its fetch
+   * take no clock. HO 790: the route passes
    * `routeStart + 240_000` inside its 290s soft timeout, so trades still run
    * after the sync. What a tick doesn't reach stays queued for the next one.
    */
@@ -560,6 +582,11 @@ export type RunSyncOptions = {
   // HO 793: the drain's order, default `fifo`. `listDay` is the order before HO 793 (oldest list day first), kept only
   // as leg O's control (scripts/diagnostic/sync-frontier-790.ts); nothing else should set it.
   drainOrder?: "fifo" | "listDay";
+  // HO 857: bills in flight at once in the drain, default 1. The route passes DRAIN_CONCURRENCY. A pass from the box
+  // passes none, so it keeps one bill in flight and its reset cap stays exact.
+  concurrency?: number;
+  // HO 857: one detail fetch's clock, default PER_DETAIL_TIMEOUT_MS. Only scripts/check-sync-drain.ts sets it.
+  detailTimeoutMs?: number;
 };
 
 // HO 790: one listing from `from` to the end of the list, every entry into the queue (since HO 793 the wide listing's
@@ -613,28 +640,37 @@ async function walkList(
   }
 }
 
-// HO 790: drain one queued bill. A row the drain doesn't clear is charged an attempt; the third deletes it.
+// HO 857: the attempt a failed fetch owes its row, which `charge` writes after the drain.
+type Charge = { id: string; attempts: number; error: string };
+
+// HO 790: drain one queued bill. HO 857: it writes no attempt itself. It returns the Charge a failed fetch owes,
+// `rateLimited` on a 429 past fetchJson's waits, or null for a bill that landed or ran out its clock.
 async function drainOne(
   db: ReturnType<typeof getDb>,
   apiKey: string,
   row: { id: string; attempts: number },
   source: QueueSource,
   stats: SyncStats,
-): Promise<void> {
+  timeoutMs: number,
+): Promise<Charge | "rateLimited" | null> {
   const { id } = row;
   const [congress, type, number] = id.split("-");
   let error: string | null = null;
-  // HO 116: detail fetch is bounded by a 15s AbortController. Same shape
-  // as runSummarize. `ac.signal.aborted` after a throw means the timer
-  // fired; that bill counts as timedOut (subset of failed), and its queue
-  // row stays for the next tick.
+  // HO 116: the detail fetch is bounded by an AbortController, runSummarize's shape: 15s until HO 857, `timeoutMs`
+  // since (PER_DETAIL_TIMEOUT_MS on the cron). `ac.signal.aborted` after a throw from the fetch means the timer
+  // fired; that bill counts as timedOut (subset of failed), and its queue row stays for the next tick, since HO 857
+  // uncharged. The clock is the fetch's alone: it's cleared once the detail is read, so a slow store write after it
+  // is charged as a store failure and never reads as a timeout.
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), PER_DETAIL_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  let answered = false;
   try {
     const detailRes = await fetchJson<DetailResponse>(
       detailUrl(Number(congress), type ?? "", number ?? "", apiKey),
       ac.signal,
     );
+    answered = true;
+    clearTimeout(timer);
     const detail = detailRes.bill;
     if (!detail) {
       console.warn(`skip ${id}: detail response missing bill`);
@@ -657,29 +693,37 @@ async function drainOne(
       }
     }
   } catch (err) {
-    if (ac.signal.aborted) {
-      stats.timedOut++;
-      console.warn(`timeout ${id}: detail exceeded ${PER_DETAIL_TIMEOUT_MS}ms`);
-      error = `detail exceeded ${PER_DETAIL_TIMEOUT_MS}ms`;
-    } else {
-      console.error(`failed ${id}:`, (err as Error).message);
-      error = redactSecrets((err as Error).message);
+    if (err instanceof SyncRateLimitedError) {
+      console.warn(`rate limited on ${id}; the drain stops, and nothing is charged`);
+      return "rateLimited";
     }
+    if (!answered && ac.signal.aborted) {
+      stats.failed++;
+      stats.timedOut++;
+      console.warn(`timeout ${id}: detail exceeded ${timeoutMs}ms; it stays queued, uncharged`);
+      return null;
+    }
+    console.error(`failed ${id}:`, (err as Error).message);
+    error = redactSecrets((err as Error).message);
   } finally {
     clearTimeout(timer);
   }
-  if (error === null) return;
+  if (error === null) return null;
   stats.failed++;
-  const attempts = row.attempts + 1;
-  if (attempts >= MAX_ATTEMPTS) {
-    await db.execute({ sql: "DELETE FROM sync_queue WHERE bill_id = ? AND source = ?", args: [id, source] });
+  return { id, attempts: row.attempts + 1, error };
+}
+
+// HO 857: one failed fetch's attempt, written after the drain: the third deletes the row, named in the stats.
+async function charge(db: ReturnType<typeof getDb>, c: Charge, source: QueueSource, stats: SyncStats): Promise<void> {
+  if (c.attempts >= MAX_ATTEMPTS) {
+    await db.execute({ sql: "DELETE FROM sync_queue WHERE bill_id = ? AND source = ?", args: [c.id, source] });
     stats.droppedCount++;
-    if (stats.dropped.length < DROPPED_CAP) stats.dropped.push(id);
-    console.warn(`dropped ${id} from the queue after ${attempts} failed fetches: ${error}`);
+    if (stats.dropped.length < DROPPED_CAP) stats.dropped.push(c.id);
+    console.warn(`dropped ${c.id} from the queue after ${c.attempts} failed fetches: ${c.error}`);
   } else {
     await db.execute({
       sql: "UPDATE sync_queue SET attempts = ?, last_error = ? WHERE bill_id = ? AND source = ?",
-      args: [attempts, error.slice(0, 300), id, source],
+      args: [c.attempts, c.error.slice(0, 300), c.id, source],
     });
   }
 }
@@ -692,13 +736,15 @@ async function drainOne(
 async function drain(
   db: ReturnType<typeof getDb>,
   apiKey: string,
-  cfg: { source: QueueSource; deadlineMs?: number; maxResets?: number; order?: "fifo" | "listDay" },
+  cfg: { source: QueueSource; deadlineMs?: number; maxResets?: number; order?: "fifo" | "listDay"; concurrency?: number; timeoutMs?: number },
   stats: SyncStats,
 ): Promise<void> {
   const fifo = (cfg.order ?? "fifo") === "fifo";
   const cols = fifo ? "enqueued_at, list_update_day, bill_id" : "list_update_day, enqueued_at, bill_id";
   let cursor: [string, string, string] | null = null;
-  rounds: while (true) {
+  let stop = false;
+  const charges: Charge[] = [];
+  while (!stop) {
     const r = await db.execute(
       cursor === null
         ? {
@@ -714,26 +760,48 @@ async function drain(
             args: [cfg.source, MAX_ATTEMPTS, ...cursor, DRAIN_BATCH],
           },
     );
-    for (const row of r.rows) {
-      // Checked before starting any bill, so the only thing that can push us past `deadlineMs` is the 15s
-      // per-detail AbortController.
-      if (cfg.deadlineMs !== undefined && Date.now() >= cfg.deadlineMs) {
-        stats.budgetStopped = true;
-        console.log(`budget reached after ${stats.upserted + stats.failed} queued bill(s); the rest wait for the next tick`);
-        break rounds;
+    // HO 857: `concurrency` workers take the round's rows in its order. The deadline, the reset cap and a 429 each set
+    // `stop`, which ends the starts, and a bill already in flight in another worker runs to its own end and lands.
+    // A round no stop cut started every row, so the next round reads past its last row, as before HO 857.
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (!stop && next < r.rows.length) {
+        // Checked before starting any bill, so what can push us past `deadlineMs` is a bill already in flight: its
+        // fetch, which ends by `deadlineMs` plus the per-detail clock, and its store writes after it, which no clock bounds.
+        if (cfg.deadlineMs !== undefined && Date.now() >= cfg.deadlineMs) {
+          stats.budgetStopped = true;
+          stop = true;
+          console.log(`budget reached after ${stats.upserted + stats.failed} queued bill(s); the rest wait for the next tick`);
+          return;
+        }
+        if (cfg.maxResets !== undefined && stats.resets >= cfg.maxResets) {
+          stop = true;
+          console.log(`reset cap ${cfg.maxResets} reached; the drain stops starting bills`);
+          return;
+        }
+        const row = r.rows[next++]!;
+        const out = await drainOne(db, apiKey, { id: row.bill_id as string, attempts: Number(row.attempts) }, cfg.source, stats, cfg.timeoutMs ?? PER_DETAIL_TIMEOUT_MS);
+        if (out === "rateLimited") {
+          stats.rateLimited = true;
+          stop = true;
+        } else if (out) charges.push(out);
       }
-      if (cfg.maxResets !== undefined && stats.resets >= cfg.maxResets) {
-        console.log(`reset cap ${cfg.maxResets} reached; the drain stops starting bills`);
-        break rounds;
-      }
-      const id = row.bill_id as string;
+    };
+    await Promise.all(Array.from({ length: Math.max(1, cfg.concurrency ?? 1) }, worker));
+    const last = r.rows[r.rows.length - 1];
+    if (last) {
+      const id = last.bill_id as string;
       cursor = fifo
-        ? [row.enqueued_at as string, row.list_update_day as string, id]
-        : [row.list_update_day as string, row.enqueued_at as string, id];
-      await drainOne(db, apiKey, { id, attempts: Number(row.attempts) }, cfg.source, stats);
+        ? [last.enqueued_at as string, last.list_update_day as string, id]
+        : [last.list_update_day as string, last.enqueued_at as string, id];
     }
     if (r.rows.length < DRAIN_BATCH) break;
   }
+  // HO 857: the attempts are charged here, after the drain, once the outage test has read. A run in which
+  // OUTAGE_MIN_FAILURES or more fetches failed and none landed charges none, committees' rule.
+  stats.outage = stats.upserted === 0 && stats.failed >= OUTAGE_MIN_FAILURES;
+  if (stats.outage) console.warn(`${stats.failed} fetches failed and none landed: an outage, and nothing is charged`);
+  else for (const c of charges) await charge(db, c, cfg.source, stats);
 }
 
 // HO 839: the previous Congress's tail, run after the current listing. Its frontier is its own sync_state row,
@@ -856,6 +924,8 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
     queueAfter: 0,
     dropped: [],
     droppedCount: 0,
+    rateLimited: false,
+    outage: false,
     wide: false,
     wideComplete: false,
     resets: 0,
@@ -913,7 +983,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
     }
   }
 
-  await drain(db, apiKey, { source, deadlineMs, maxResets: opts.maxResets, order: opts.drainOrder }, stats);
+  await drain(db, apiKey, { source, deadlineMs, maxResets: opts.maxResets, order: opts.drainOrder, concurrency: opts.concurrency, timeoutMs: opts.detailTimeoutMs }, stats);
   stats.queueAfter = await queueDepth(db, source);
 
   console.log(

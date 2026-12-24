@@ -2,7 +2,7 @@ import { expireTag } from "@/lib/cache/expire-tag";
 import { NextResponse } from "next/server";
 import { wrapCronRoute } from "@/lib/cron-log";
 import { runReportCatchup } from "@/lib/report-generation";
-import { runSync } from "@/lib/sync";
+import { DRAIN_CONCURRENCY, runSync } from "@/lib/sync";
 import { ingestTrades, type TradesIngestResult } from "@/lib/trades-ingest";
 
 // Sync cron, every 6h (`0 */6`, vercel.json). HO 115 split summarize out; HO 116 bounded runSync;
@@ -17,14 +17,19 @@ import { ingestTrades, type TradesIngestResult } from "@/lib/trades-ingest";
 // GONE from that payload as of HO 667, so a row with no `lead` key is a
 // post-667 tick, not a truncated payload. HO 790: the sync lists from the
 // frontier in sync_state into sync_queue and drains it, so a tick the budget
-// stops leaves its rows queued for the next one (lib/sync.ts header).
+// stops leaves its rows queued for the next one (lib/sync.ts header). HO 857:
+// the drain keeps six bills in flight (`DRAIN_CONCURRENCY`) on a 20s clock
+// each; a fetch that runs out that clock, a 429 past fetchJson's waits and an
+// outage charge no attempt, and each, with a dropped row, is named in
+// chronicErr.
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 // HO 790: stop starting new list pages and queued bills in runSync 240s after
 // route start; the report catch-up before it counts against the 240s, and a
-// detail fetch in flight then is cut by its 15s cap. Trades follow, inside the
-// 290s soft timeout under the 300s ceiling: the committees route's layering
+// detail fetch in flight then is cut by its own cap, 15s until HO 857 and 20s
+// since, so a fetch started just before 240s ends by 260s. Trades follow, inside
+// the 290s soft timeout under the 300s ceiling: the committees route's layering
 // (app/api/cron/committees/route.ts). Until HO 790 the budget was 30s under a
 // 60s ceiling, and a tick got through a median 63 bills.
 const SYNC_BUDGET_MS = 240_000;
@@ -103,13 +108,13 @@ async function handle(request: Request) {
     timings.reportCatchup = Date.now() - tCatchup;
 
     const tSync = Date.now();
-    const sync = await runSync({ deadlineMs: routeStart + SYNC_BUDGET_MS });
+    const sync = await runSync({ deadlineMs: routeStart + SYNC_BUDGET_MS, concurrency: DRAIN_CONCURRENCY });
     timings.sync = Date.now() - tSync;
     console.log(
       `[sync] runSync: ${timings.sync}ms ` +
         `(seen=${sync.seen} enqueued=${sync.enqueued} upserted=${sync.upserted} skipped=${sync.skipped} ` +
-        `failed=${sync.failed} timeout=${sync.timedOut} queue=${sync.queueBefore}→${sync.queueAfter} ` +
-        `listComplete=${sync.listComplete} budgetStopped=${sync.budgetStopped})`,
+        `failed=${sync.failed} timeout=${sync.timedOut} dropped=${sync.droppedCount} queue=${sync.queueBefore}→${sync.queueAfter} ` +
+        `listComplete=${sync.listComplete} budgetStopped=${sync.budgetStopped} rateLimited=${sync.rateLimited} outage=${sync.outage})`,
     );
     // Invalidate after sync writes new bill rows so the dashboard sees them
     // before any later step in this tick fails.
@@ -162,8 +167,22 @@ async function handle(request: Request) {
       },
       // Non-fatal surfacing into cron_runs.error_message (status stays success).
       // HO 850: one warning each; the wrapper (lib/cron-log.ts) joins them.
+      // HO 857: the drain's four, each on a run that meets it, so the digest
+      // sees them. The digest's warningName cuts at the first colon and
+      // warningCount reads the number after it (lib/watchdog-digest.ts), so
+      // `bill detail timeouts: 5` keeps its name and its count. The 3 is
+      // lib/sync.ts's MAX_ATTEMPTS. An outage reads as the fourth warning on a
+      // success row, where committees' walk records `error` on one.
       chronicErr: [
         reportCatchupError ? `report-catchup-failed: ${reportCatchupError}` : null,
+        sync.droppedCount > 0
+          ? `bills dropped from the sync queue after 3 failed fetches: ${sync.droppedCount} (${sync.dropped.slice(0, 3).join(", ")}${sync.droppedCount > 3 ? ", …" : ""})`
+          : null,
+        sync.timedOut > 0 ? `bill detail timeouts: ${sync.timedOut}` : null,
+        sync.rateLimited ? "bill sync stopped on a 429" : null,
+        sync.outage
+          ? `bill sync outage, nothing charged: ${sync.failed} fetches failed and none landed`
+          : null,
         tradesError ? `trades-failed: ${tradesError}` : null,
         trades && trades.deleteRefused > 0
           ? `trades-delete-refused: ${trades.deleteRefused}`
