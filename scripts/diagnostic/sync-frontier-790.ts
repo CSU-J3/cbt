@@ -895,6 +895,24 @@ async function legP() {
   const s2 = await drainRounds(free, { cap: 1, go: true, h0: 0, onePct: 0, checkpointAt: 1, stopAt: 0, haltAt: 0 });
   const left2 = (await queueRows()).filter((row) => row.source === "backfill").length;
   check("the checkpoint stops a run without --go, and halts one past the halt line with it", s1.ended === "stopped" && left1 === 5 && s2.ended === "halted" && left2 === 4, `without --go: ${s1.ended}, ${left1} left · with --go past the halt line: ${s2.ended}, ${left2} left`);
+
+  // HO 857: three bills whose detail always answers 503, alone in the backfill queue, read as an outage and charge
+  // nothing, so the pass ends stuck after one round; one such bill alone is charged each round and drops on its third.
+  const loose: DrainCfg = { cap: 150, go: true, h0: 0, onePct: 0, checkpointAt: 1e9, stopAt: 1e9, haltAt: 1e9 };
+  await L.db.execute("DELETE FROM sync_queue WHERE source = 'backfill'");
+  const three = L.ids.slice(740, 743);
+  three.forEach((id) => stub.failDetail.set(id, Number.POSITIVE_INFINITY));
+  await enqueueBackfill(L.db, three.map((id) => ({ id, cls: "behind", day: dayOf(L.baseAt.get(id)!) })));
+  const s3 = await drainRounds(free, loose);
+  const q3 = (await queueRows()).filter((row) => row.source === "backfill");
+  check("HO 857: three bills that fail alone read as an outage, and the pass ends stuck after one round, all three at 0 attempts", s3.ended === "stuck" && s3.rounds === 1 && q3.length === 3 && q3.every((row) => Number(row.attempts) === 0), `${s3.ended} after ${s3.rounds} round(s) · ${q3.map((row) => `${String(row.bill_id)}@${String(row.attempts)}`).join(", ")}`);
+  await L.db.execute("DELETE FROM sync_queue WHERE source = 'backfill'");
+  const one = L.ids[743]!;
+  stub.failDetail.set(one, Number.POSITIVE_INFINITY);
+  await enqueueBackfill(L.db, [{ id: one, cls: "behind", day: dayOf(L.baseAt.get(one)!) }]);
+  const s4 = await drainRounds(free, loose);
+  const q4 = (await queueRows()).filter((row) => row.source === "backfill");
+  check("HO 857: one bill that fails alone is charged each round and dropped on its third, so the pass ends empty", s4.ended === "empty" && s4.rounds === 3 && s4.sum.dropped === 1 && q4.length === 0, `${s4.ended} after ${s4.rounds} round(s) · dropped ${s4.sum.dropped} · backfill rows left ${q4.length}`);
 }
 
 async function legs() {
@@ -1035,7 +1053,7 @@ function nextBoundary(): number {
 // Rounds of the cron's drain on the backfill queue, each ending at the reset cap, the next 90 s past the next 10-minute
 // boundary, a round held while the pass's addition to the summary hole is over 1% of the corpus; the checkpoint at
 // the first round boundary at or past checkpointAt drained.
-async function drainRounds(deps: DrainDeps, cfg: DrainCfg): Promise<{ sum: DrainSum; rounds: number; waits: number; ended: "empty" | "stopped" | "halted" }> {
+async function drainRounds(deps: DrainDeps, cfg: DrainCfg): Promise<{ sum: DrainSum; rounds: number; waits: number; ended: "empty" | "stopped" | "halted" | "stuck" }> {
   const sum: DrainSum = { fetched: 0, written: 0, resets: 0, byAction: 0, byText: 0, crs: 0, crsOnly: 0, title: 0, failed: 0, dropped: 0 };
   let checked = false;
   let waits = 0;
@@ -1073,6 +1091,15 @@ async function drainRounds(deps: DrainDeps, cfg: DrainCfg): Promise<{ sum: Drain
       if (projected > cfg.stopAt && !cfg.go) { say(`  over ${fmtN(cfg.stopAt)}: stopped. About 1,500 Gemini tokens a reset; continuing is Corey's call, given as --go on the same command.`); return { sum, rounds: round, waits, ended: "stopped" }; }
     }
     if (left === 0) { say(`  the backfill queue is empty`); return { sum, rounds: round, waits, ended: "empty" }; }
+    // HO 857: a fetch that runs out its clock, a 429 and an outage charge nothing, so the pass would refetch a remainder
+    // of bills that only time out, or of 3 or more that only fail, every round and never empty its queue. A round that
+    // writes nothing, drops nothing and charges no attempt ends the pass, its rows left for a rerun. A bill that fails
+    // alone is still charged, so it drops on its third round as before.
+    const charged = n("failed") - n("timedOut") > 0 && s.outage !== true;
+    if (n("upserted") === 0 && n("droppedCount") === 0 && !charged) {
+      say(`  round ${round} wrote nothing, dropped nothing and charged no attempt (timedOut ${n("timedOut")} · rateLimited ${String(s.rateLimited)} · outage ${String(s.outage)}): the ${fmtN(left)} left wait for a rerun`);
+      return { sum, rounds: round, waits, ended: "stuck" };
+    }
     const t = nextBoundary();
     say(`  next round ${when(t)}`);
     await deps.sleepUntil(t);

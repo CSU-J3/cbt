@@ -137,9 +137,18 @@ jobs:
       # nothing, the deadline, a 429 and a 401 ending the starts, an outage still
       # an outage; the meetings route's two-runs-short test; and the repair's
       # --release run as the CLI on the same store. No network, no prod store,
-      # no secret, so it rides the secretless PR path.
+      # no secret, so it rides the secretless PR path. HO 857 adds a fetch cut
+      # by the deadline's cap and the constants the route uses.
       - name: Committees walk
         run: npm run check:committees-walk
+      # HO 857 — the bill sync's drain: the real runSync, drain only, on a
+      # temporary file: store with a stub fetch, six bills in flight, a timeout
+      # charging nothing, the deadline, a 429 past fetchJson's waits and an
+      # outage charging nothing, the 500-row round crossed, the reset cap exact
+      # at one in flight, and the constants the route uses. No network, no prod
+      # store, no secret, so it rides the secretless PR path.
+      - name: Sync drain
+        run: npm run check:sync-drain
 
 
       - name: Build

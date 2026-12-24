@@ -24,7 +24,14 @@
 //      a deadline stop then short, short then a deadline stop, and no earlier row;
 //   9. `npm run repair:committee-bills -- --release`, run as the CLI on the same store: a
 //      bill at 5 failures listed and one at 2 not, the dry run writing nothing, then
-//      `--write` releasing the bill at 5 and leaving the one at 2, with no GET made.
+//      `--write` releasing the bill at 5 and leaving the one at 2, with no GET made;
+//  10. HO 857: six fetches cut by the deadline's cap (the deadline plus 3 s, below the
+//      bill's own clock): a deadline stop, nothing charged, `timedOut` 0 and no outage
+//      (fails there, one bill in flight; holds at 0f96eb4, where a cut read as a
+//      timeout would read 6 and an outage);
+//  11. HO 857: the constants the route uses: WALK_CONCURRENCY at 6, the route passing it
+//      and no clock of its own, and the walk's default bill clock at 20 s, read off the
+//      abort it sets (fails there, no WALK_CONCURRENCY and an 8 s clock; holds at 0f96eb4).
 //
 // A fetch's clock is 1 s here (`billTimeoutMs`, which the cron leaves at 20 s), far above
 // the stub's answers, and 150 ms in the two cases with a hanging bill, so a hang times out
@@ -33,7 +40,7 @@
 //
 //   npm run check:committees-walk
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,7 +94,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
 const { getCurrentCongress } = await import("../lib/congress");
 const C = getCurrentCongress();
 const { getDb } = await import("../lib/db");
-const { syncCommitteeBills } = await import("../lib/committees-sync");
+const { syncCommitteeBills, WALK_CONCURRENCY } = await import("../lib/committees-sync");
 const { shortTwice } = await import("../lib/meetings-sync");
 refuseOtherStore();
 const db = getDb();
@@ -245,6 +252,40 @@ try {
     dry.status === 0 && wet.status === 0 && dry.stdout.includes(bill(1)) && !dry.stdout.includes(bill(2)) && afterDry[0]!.failures === 5 && afterDry[1]!.failures === 2 &&
       /rowsAffected 1 of 1/.test(wet.stdout) && afterWet[0]!.failures === 0 && afterWet[1]!.failures === 2 && !out.includes("NO-FETCH"),
     { dryExit: dry.status, writeExit: wet.status, afterDry, afterWet, released: (wet.stdout.match(/rowsAffected \d+ of \d+/) ?? [null])[0], getMade: out.includes("NO-FETCH") },
+  );
+
+  // 10: HO 856's flag 4, first gap. The bill's own clock is 10 s, so the cap, the deadline 50 ms
+  // out plus DEADLINE_GRACE_MS's 3 s, cuts every fetch first, about 3 s in.
+  await seed(6);
+  for (let i = 1; i <= 6; i++) modes[bill(i)] = "hang";
+  r = await syncCommitteeBills({ concurrency: 6, billTimeoutMs: 10_000, deadlineMs: Date.now() + 50 });
+  const cut = await Promise.all(Array.from({ length: 6 }, (_, i) => stored(bill(i + 1))));
+  check(
+    "10. six fetches cut by the deadline's cap: a deadline stop, nothing charged, timedOut 0 and no outage",
+    r.deadlineHit && !r.outage && r.timedOut === 0 && r.fetchErrors === 0 && r.billsWalked === 0 && started.length === 6 && cut.every((b) => b.failures === 0 && !b.walked) && r.remaining === 6,
+    { deadlineHit: r.deadlineHit, outage: r.outage, timedOut: r.timedOut, fetchErrors: r.fetchErrors, started: started.length, remaining: r.remaining },
+  );
+
+  // 11: HO 856's flag 4, second gap. The walk's one abort is the bill's clock (with no deadline,
+  // the cap is out of reach); the stub sets no abort of its own.
+  await seed(1);
+  const clocks: number[] = [];
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = (ms: number) => {
+    clocks.push(ms);
+    return realTimeout(ms);
+  };
+  try {
+    r = await syncCommitteeBills({ concurrency: WALK_CONCURRENCY });
+  } finally {
+    AbortSignal.timeout = realTimeout;
+  }
+  const route = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "app", "api", "cron", "committees", "route.ts"), "utf8");
+  const call = (route.match(/syncCommitteeBills\(\{[^}]*\}\)/) ?? [""])[0];
+  check(
+    "11. the constants the route uses: WALK_CONCURRENCY at 6, the route passing it and no clock, the default bill clock at 20 s",
+    WALK_CONCURRENCY === 6 && /concurrency: WALK_CONCURRENCY\b/.test(call) && !/billTimeoutMs/.test(route) && clocks.length === 1 && clocks[0] === 20_000 && r.billsWalked === 1,
+    { WALK_CONCURRENCY, routeCall: call.replace(/\s+/g, " "), clocks },
   );
 } finally {
   db.close();
