@@ -3,11 +3,13 @@
 // (HO 754's meetings method, so an entry that shifts across a boundary while the walk runs is read twice and never
 // zero times), and every listed entry goes into sync_queue keyed by bill id. When the listing reaches the end of the
 // list the frontier moves to the instant the listing began, less a 15-minute margin; a listing cut by the deadline or
-// by a failed page leaves the frontier where it was, and the next tick lists from there again. Then the tick drains
-// the queue first in, first out: each bill's detail fetched and upserted, its row deleted. A failed fetch charges
-// the row an attempt and leaves it for the next tick; the third drops it, named in the stats. HO 857: the cron's
-// drain keeps six bills in flight on a 20 s clock each. A fetch that runs out that clock is counted and charges
-// nothing, and a 429 past fetchJson's waits or an outage charges nothing either.
+// by a failed page leaves the frontier where it was, and the next tick lists from there again. HO 858: a page reads
+// through lib/congress-fetch.ts's fetchCongressJson, up to three attempts on 30, 45 and 60 s caps with waits of 2 and
+// 20 s, its retries ending a minute before the deadline; a page fails once its attempts are spent, or at once on a 4xx.
+// Then the tick drains the queue first in, first out: each bill's detail fetched and upserted, its row deleted. A
+// failed fetch charges the row an attempt and leaves it for the next tick; the third drops it, named in the stats.
+// HO 857: the cron's drain keeps six bills in flight on a 20 s clock each. A fetch that runs out that clock is counted
+// and charges nothing, and a 429 past fetchJson's waits or an outage charges nothing either.
 //
 // Nothing on this path compares a listed date with a stored one. The list prints both dates as a bare day (HO 788 read
 // 58,557 entries, none with a time), `fromDateTime` filters on updateDateIncludingText to the second, and the detail
@@ -45,6 +47,7 @@ import {
   ordinal,
   previousCongressTail,
 } from "./congress";
+import { congressAttempts, fetchCongressJson } from "./congress-fetch";
 import { getDb } from "./db";
 import { computeStageWithLaws, stageRank } from "./enums";
 import { fetchError, redactSecrets } from "./redact";
@@ -85,6 +88,17 @@ export const DRAIN_CONCURRENCY = 6;
 // HO 857: this many failed fetches with none landed is an outage, and the drain charges nothing (lib/committees-sync.ts's
 // OUTAGE_MIN_FAILURES). Six workers in a bad hour could charge a whole queue, and three such runs would drop it.
 const OUTAGE_MIN_FAILURES = 3;
+// HO 858: a list page's three attempts through lib/congress-fetch.ts's fetchCongressJson, each attempt's cap, and the
+// waits before the second and third. Until HO 858 a page had one attempt and no clock, and the runs at 11 AM, 5 PM and
+// 11 PM MT Dec 25 each lost their first page to a 520, so nothing updated after 4:45 AM that day was listed until 5 AM
+// Dec 26. The first cap is 30 s, twice the helper's own, since the first pages that answered from Dec 26 to 28 took
+// about 11 to 74 s; the 20 s wait before the third is long since two of those 520s came back within about a second.
+const LIST_CAPS_MS: readonly number[] = [30_000, 45_000, 60_000];
+const LIST_BACKOFF_MS: readonly number[] = [2_000, 20_000];
+// HO 858: a list page's retries end this long before the deadline, so the drain keeps its time. A page's first
+// attempt always runs once the listing reaches it, and walkList starts none past the deadline, so a page ends by the
+// deadline plus the first cap (270 s on the cron).
+const LIST_RESERVE_MS = 60_000;
 
 type LatestAction = { actionDate?: string; text?: string };
 type Sponsor = {
@@ -155,9 +169,13 @@ export type SyncStats = {
   bootstrapped: boolean;
   // HO 790: the frontier listing reached the end of the list; only then does the frontier move.
   listComplete: boolean;
-  // HO 790: a list page that threw (a 5xx past fetchJson's 429 retry, a network failure), redacted. The frontier
-  // stays and the tick goes on to the drain.
+  // HO 790: a list page that threw, redacted. The frontier stays and the tick goes on to the drain. HO 858: the page
+  // reads through fetchCongressJson, so a 5xx, a timeout or a network failure on every attempt reads as the helper's
+  // text, which names the listing, the offset and each attempt's outcome and no URL; a 4xx, or a 429 past the
+  // helper's waits, ends the page at once with fetchError's text, its key removed.
   listError: string | null;
+  // HO 858: attempts past the first across the tick's list pages, the tail's included.
+  listRetries: number;
   // HO 790: list pages read across the tick's listings, and the frontier listing's own pagination.count.
   pages: number;
   listedCount: number | null;
@@ -219,7 +237,8 @@ function effectiveUpdate(b: { updateDateIncludingText?: string; updateDate?: str
 }
 
 // HO 857: a 429 past fetchJson's three waits. The key's hourly allowance is spent, which no bill caused, so the drain
-// stops starting bills and charges none. A list page that meets one fails as before, with the same message.
+// stops starting bills and charges none. HO 858: fetchJson reads the drain's details alone. A list page reads through
+// fetchCongressJson, whose own three 429 waits end in fetchError's text, and the listing fails as any listing does.
 class SyncRateLimitedError extends Error {}
 
 async function fetchJson<T>(
@@ -587,16 +606,23 @@ export type RunSyncOptions = {
   concurrency?: number;
   // HO 857: one detail fetch's clock, default PER_DETAIL_TIMEOUT_MS. Only scripts/check-sync-drain.ts sets it.
   detailTimeoutMs?: number;
+  // HO 858: a list page's attempts, default LIST_CAPS_MS, LIST_BACKOFF_MS and LIST_RESERVE_MS. Only
+  // scripts/check-sync-listing.ts sets it.
+  listPlan?: ListPlan;
 };
+
+type ListPlan = { capsMs: readonly number[]; backoffMs: readonly number[]; reserveMs: number };
+const LIST_PLAN: ListPlan = { capsMs: LIST_CAPS_MS, backoffMs: LIST_BACKOFF_MS, reserveMs: LIST_RESERVE_MS };
 
 // HO 790: one listing from `from` to the end of the list, every entry into the queue (since HO 793 the wide listing's
 // too). Returns whether it reached the end, which a cut or a thrown page doesn't. HO 839: `congress` is the one listed
-// (the tail's is the previous one).
+// (the tail's is the previous one). HO 858: `name` (frontier, wide, tail or tail look-back) labels the pages' lines and
+// errors, and `plan` holds a page's attempts; the retries end `plan.reserveMs` before the deadline.
 async function walkList(
   db: ReturnType<typeof getDb>,
   apiKey: string,
   from: string,
-  cfg: { overlap: number; deadlineMs?: number; source: QueueSource; wide: boolean; congress: number },
+  cfg: { overlap: number; deadlineMs?: number; source: QueueSource; wide: boolean; congress: number; name: string; plan: ListPlan },
   stats: SyncStats,
 ): Promise<boolean> {
   let offset = 0;
@@ -607,7 +633,14 @@ async function walkList(
         console.log(`budget reached before list page offset=${offset}; the listing from ${from} is cut`);
         return false;
       }
-      const page = await fetchJson<ListResponse>(listUrl(cfg.congress, from, offset, apiKey));
+      const got = await fetchCongressJson<ListResponse>(listUrl(cfg.congress, from, offset, apiKey), {
+        label: `bills ${cfg.congress} ${cfg.name} list offset ${offset}`,
+        deadlineMs: cfg.deadlineMs === undefined ? undefined : cfg.deadlineMs - cfg.plan.reserveMs,
+        capsMs: cfg.plan.capsMs,
+        backoffMs: cfg.plan.backoffMs,
+      });
+      stats.listRetries += got.attempts - 1;
+      const page = got.data;
       stats.pages++;
       if (offset === 0 && !cfg.wide) stats.listedCount = page.pagination?.count ?? null;
       const bills = page.bills ?? [];
@@ -634,6 +667,7 @@ async function walkList(
       offset += PAGE_SIZE - cfg.overlap;
     }
   } catch (err) {
+    stats.listRetries += congressAttempts(err) - 1;
     stats.listError = redactSecrets((err as Error).message);
     console.error(`list from ${from} failed at offset=${offset}: ${stats.listError}`);
     return false;
@@ -812,7 +846,7 @@ async function runTail(
   apiKey: string,
   tailCongress: number,
   frontierAtTickStart: string,
-  cfg: { overlap: number; deadlineMs?: number; source: QueueSource; now: Date; wide?: boolean },
+  cfg: { overlap: number; deadlineMs?: number; source: QueueSource; now: Date; wide?: boolean; plan: ListPlan },
   stats: SyncStats,
 ): Promise<BillsTailStats> {
   const r = await db.execute({
@@ -847,7 +881,7 @@ async function runTail(
     db,
     apiKey,
     from,
-    { overlap: cfg.overlap, deadlineMs: cfg.deadlineMs, source: cfg.source, wide: true, congress: tailCongress },
+    { overlap: cfg.overlap, deadlineMs: cfg.deadlineMs, source: cfg.source, wide: true, congress: tailCongress, name: "tail", plan: cfg.plan },
     stats,
   );
   let frontierAfter = from;
@@ -870,7 +904,7 @@ async function runTail(
       db,
       apiKey,
       wideFrom,
-      { overlap: cfg.overlap, deadlineMs: cfg.deadlineMs, source: cfg.source, wide: true, congress: tailCongress },
+      { overlap: cfg.overlap, deadlineMs: cfg.deadlineMs, source: cfg.source, wide: true, congress: tailCongress, name: "tail look-back", plan: cfg.plan },
       stats,
     );
     if (wideComplete) await setSyncState(db, TAIL_WIDE_KEY, new Date().toISOString());
@@ -901,6 +935,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
   const deadlineMs = opts.deadlineMs;
   const source: QueueSource = opts.source ?? "live";
   const overlap = opts.overlap ?? OVERLAP;
+  const plan = opts.listPlan ?? LIST_PLAN;
   // HO 839: one reading of the clock per tick, for the listing's congress and the tail's window.
   const now = new Date();
   const congress = getCurrentCongress(now);
@@ -917,6 +952,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
     bootstrapped: false,
     listComplete: false,
     listError: null,
+    listRetries: 0,
     pages: 0,
     listedCount: null,
     enqueued: 0,
@@ -958,7 +994,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
     );
 
     const listingStartedAt = Date.now();
-    stats.listComplete = await walkList(db, apiKey, from, { overlap, deadlineMs, source, wide: false, congress }, stats);
+    stats.listComplete = await walkList(db, apiKey, from, { overlap, deadlineMs, source, wide: false, congress, name: "frontier", plan }, stats);
     if (stats.listComplete && !explicit) {
       const next = isoSeconds(listingStartedAt - FRONTIER_MARGIN_MS);
       await setFrontier(db, next);
@@ -971,7 +1007,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
       stats.wide = true;
       const wideFrom = isoSeconds(Date.parse(normalizeDateTime(from)) - WIDE_WINDOW_MS);
       console.log(`wide listing since ${wideFrom}: every entry it lists`);
-      stats.wideComplete = await walkList(db, apiKey, wideFrom, { overlap, deadlineMs, source, wide: true, congress }, stats);
+      stats.wideComplete = await walkList(db, apiKey, wideFrom, { overlap, deadlineMs, source, wide: true, congress, name: "wide", plan }, stats);
       if (stats.wideComplete) await setSyncState(db, WIDE_KEY, new Date().toISOString());
     }
 
@@ -979,7 +1015,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
     // fromDateTime (a run by hand), as the wide listing isn't.
     const tail = explicit ? null : previousCongressTail(now, TAIL_DAYS);
     if (tail) {
-      stats.tail = await runTail(db, apiKey, tail.congress, frontier, { overlap, deadlineMs, source, now, wide: opts.wide }, stats);
+      stats.tail = await runTail(db, apiKey, tail.congress, frontier, { overlap, deadlineMs, source, now, wide: opts.wide, plan }, stats);
     }
   }
 
@@ -989,7 +1025,7 @@ export async function runSync(opts: RunSyncOptions = {}): Promise<SyncStats> {
   console.log(
     `done: seen=${stats.seen} enqueued=${stats.enqueued} upserted=${stats.upserted} resets=${stats.resets} ` +
       `skipped=${stats.skipped} failed=${stats.failed} timeout=${stats.timedOut} dropped=${stats.droppedCount} ` +
-      `queue=${stats.queueBefore}→${stats.queueAfter} listComplete=${stats.listComplete} wide=${stats.wide} ` +
+      `queue=${stats.queueBefore}→${stats.queueAfter} listComplete=${stats.listComplete} listRetries=${stats.listRetries} wide=${stats.wide} ` +
       `frontier=${stats.frontierBefore}→${stats.frontierAfter} budgetStopped=${stats.budgetStopped}` +
       (stats.listError ? ` listError=${stats.listError}` : ""),
   );

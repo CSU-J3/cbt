@@ -21,14 +21,19 @@ import { ingestTrades, type TradesIngestResult } from "@/lib/trades-ingest";
 // the drain keeps six bills in flight (`DRAIN_CONCURRENCY`) on a 20s clock
 // each; a fetch that runs out that clock, a 429 past fetchJson's waits and an
 // outage charge no attempt, and each, with a dropped row, is named in
-// chronicErr.
+// chronicErr. HO 858: a list page reads through fetchCongressJson, three
+// attempts with their retries ending 60s before the 240s budget runs out
+// (lib/sync.ts LIST_CAPS_MS), and chronicErr names a failed listing, the
+// tail's apart, and a frontier listing the budget cuts.
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 // HO 790: stop starting new list pages and queued bills in runSync 240s after
 // route start; the report catch-up before it counts against the 240s, and a
 // detail fetch in flight then is cut by its own cap, 15s until HO 857 and 20s
-// since, so a fetch started just before 240s ends by 260s. Trades follow, inside
+// since, so a fetch started just before 240s ends by 260s. HO 858: a list
+// page's first attempt, on its 30s cap, ends by 270s the same way, and its
+// retries end by 180s. Trades follow, inside
 // the 290s soft timeout under the 300s ceiling: the committees route's layering
 // (app/api/cron/committees/route.ts). Until HO 790 the budget was 30s under a
 // 60s ceiling, and a tick got through a median 63 bills.
@@ -114,7 +119,7 @@ async function handle(request: Request) {
       `[sync] runSync: ${timings.sync}ms ` +
         `(seen=${sync.seen} enqueued=${sync.enqueued} upserted=${sync.upserted} skipped=${sync.skipped} ` +
         `failed=${sync.failed} timeout=${sync.timedOut} dropped=${sync.droppedCount} queue=${sync.queueBefore}→${sync.queueAfter} ` +
-        `listComplete=${sync.listComplete} budgetStopped=${sync.budgetStopped} rateLimited=${sync.rateLimited} outage=${sync.outage})`,
+        `listComplete=${sync.listComplete} listRetries=${sync.listRetries} budgetStopped=${sync.budgetStopped} rateLimited=${sync.rateLimited} outage=${sync.outage})`,
     );
     // Invalidate after sync writes new bill rows so the dashboard sees them
     // before any later step in this tick fails.
@@ -172,17 +177,26 @@ async function handle(request: Request) {
       // warningCount reads the number after it (lib/watchdog-digest.ts), so
       // `bill detail timeouts: 5` keeps its name and its count. The 3 is
       // lib/sync.ts's MAX_ATTEMPTS. An outage reads as the fourth warning on a
-      // success row, where committees' walk records `error` on one.
+      // success row, where committees' walk records `error` on one. HO 858: the
+      // 429's warning holds no number, so the digest reads no count from it
+      // (`bill sync stopped on a 429` read 429). The cut holds none either, and
+      // a failed listing's text after its first colon opens on `bills` or
+      // `fetch`, so warningName reads the three with no Congress or offset and
+      // warningCount reads none.
       chronicErr: [
         reportCatchupError ? `report-catchup-failed: ${reportCatchupError}` : null,
         sync.droppedCount > 0
           ? `bills dropped from the sync queue after 3 failed fetches: ${sync.droppedCount} (${sync.dropped.slice(0, 3).join(", ")}${sync.droppedCount > 3 ? ", …" : ""})`
           : null,
         sync.timedOut > 0 ? `bill detail timeouts: ${sync.timedOut}` : null,
-        sync.rateLimited ? "bill sync stopped on a 429" : null,
+        sync.rateLimited ? "bill sync stopped: rate limited past its waits" : null,
         sync.outage
           ? `bill sync outage, nothing charged: ${sync.failed} fetches failed and none landed`
           : null,
+        // HO 858: a listing that didn't finish, so what it would have queued waits.
+        sync.listError ? `bill listing failed: ${sync.listError}` : null,
+        !sync.listComplete && !sync.listError ? "bill listing cut by the budget" : null,
+        sync.tail?.error ? `bill tail listing failed: ${sync.tail.error}` : null,
         tradesError ? `trades-failed: ${tradesError}` : null,
         trades && trades.deleteRefused > 0
           ? `trades-delete-refused: ${trades.deleteRefused}`

@@ -44,8 +44,9 @@ import { fetchError, redactSecrets } from "./redact";
 
 const API_BASE = "https://api.congress.gov/v3";
 const PAGE_SIZE = 250;
-// Hard wall-clock cap per detail fetch (mirrors lib/sync.ts PER_DETAIL_TIMEOUT_MS)
-// so a single hung Congress.gov call can't burn the cron tick.
+// Hard wall-clock cap per detail fetch, so a single hung Congress.gov call can't
+// burn the cron tick. HO 858: the 15 s is this sync's own. It matched lib/sync.ts's
+// PER_DETAIL_TIMEOUT_MS until HO 857, which set that one to 20 s.
 const PER_DETAIL_TIMEOUT_MS = 15_000;
 // Buffer statements across amendments and flush in chunks. 100 mirrors the HO 435
 // LDA tuning — a ~100-stmt write transaction clears in the gaps between the
