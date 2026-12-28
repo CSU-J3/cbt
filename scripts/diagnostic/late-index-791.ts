@@ -67,7 +67,7 @@ const WALK_SINCE = "2026-10-26T00:05:00Z";
 const HOUR = 3_600_000;
 const DAY_MS = 86_400_000;
 const WIDE_WINDOW_MS = 48 * HOUR; // lib/sync.ts WIDE_WINDOW_MS
-const DETAIL_TIMEOUT_MS = 15_000; // lib/sync.ts PER_DETAIL_TIMEOUT_MS
+const DETAIL_TIMEOUT_MS = 15_000; // HO 791's own (HO 858): lib/sync.ts PER_DETAIL_TIMEOUT_MS until HO 857, which set that one to 20 s
 
 const out: string[] = [];
 const say = (s = "") => { const r = redactSecrets(s); out.push(r); process.stdout.write(`${r}\n`); };

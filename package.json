@@ -75,7 +75,8 @@
     "check:watchdog": "tsx scripts/check-watchdog.ts",
     "check:nominations": "tsx scripts/check-nominations.ts",
     "check:committees-walk": "tsx scripts/check-committees-walk.ts",
-    "check:sync-drain": "tsx scripts/check-sync-drain.ts"
+    "check:sync-drain": "tsx scripts/check-sync-drain.ts",
+    "check:sync-listing": "tsx scripts/check-sync-listing.ts"
   },
   "dependencies": {
     "@google/genai": "^1.51.0",

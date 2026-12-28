@@ -628,7 +628,7 @@ async function legD() {
   ids.forEach((id, k) => stub.update(id, { instant: floorS(Date.now() - 2 * HOUR + k * MIN) }));
   await tick("enqueue the 5 (maxResets: 0)", { maxResets: 0 });
   const queued = (await queueRows()).length;
-  stub.failNextList = 1;
+  stub.failNextList = 3; // HO 858: a list page gets three attempts
   const ti = await tick("the 503 tick", {});
   const le = String(S(ti.stats, "listError") ?? "");
   check("listError set and redacted, the frontier unchanged, the tick returns normally", ti.err === null && le.includes("503") && !le.includes(LEGS_KEY) && S(ti.stats, "frontierAfter") === S(ti.stats, "frontierBefore"), `threw ${ti.err ? ti.err.message : "no"} · listError "${le}" · frontier ${String(S(ti.stats, "frontierBefore"))} → ${String(S(ti.stats, "frontierAfter"))}`);

@@ -150,6 +150,10 @@ jobs:
       - name: Sync drain
         run: npm run check:sync-drain
 
+      # HO 858: the bill sync's listing on a temporary store with a stub fetch.
+      - name: Sync listing
+        run: npm run check:sync-listing
+
 
       - name: Build
         run: npm run build

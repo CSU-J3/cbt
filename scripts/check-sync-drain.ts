@@ -21,7 +21,14 @@
 //      the box's pace (holds there);
 //   9. the constants the route uses: DRAIN_CONCURRENCY at 6, the route passing it and no
 //      clock of its own, and the drain's default clock at 20 s, read off the timer it sets
-//      (fails there, no DRAIN_CONCURRENCY and a 15 s clock).
+//      (fails there, no DRAIN_CONCURRENCY and a 15 s clock);
+//  10. one hanging bill among six: failed 1 and timedOut 1, nothing charged (HO 858; fails
+//      there, the timeout charged an attempt);
+//  11. two hanging bills and a 500 with none landed: an outage, the 500 uncharged (HO 858;
+//      fails there, no outage test and every failure charged).
+//
+// Cases 10 and 11 are HO 857's review's two surviving mutants: a timeout dropped from
+// `failed`, and an outage test that leaves timeouts out.
 //
 // A fetch's clock is 1 s here (`detailTimeoutMs`, which the cron leaves at 20 s), far above
 // the stub's answers, and 150 ms in case 3, so a hang times out in a blink and no answer
@@ -282,6 +289,29 @@ try {
     "9. the constants the route uses: DRAIN_CONCURRENCY at 6, the route passing it and no clock, the default clock at 20 s",
     DRAIN_CONCURRENCY === 6 && /concurrency: DRAIN_CONCURRENCY\b/.test(call) && !/detailTimeoutMs/.test(route) && clocks.length === 1 && clocks[0] === 20_000 && r.upserted === 1,
     { DRAIN_CONCURRENCY, routeCall: call, clocks },
+  );
+
+  // 10 (HO 858, HO 857's review): one bill hangs among six, so the run lands five and no
+  // outage reads. The timeout counts in `failed` as well as `timedOut`, and charges nothing.
+  await seed(6);
+  modes = { [bill(1)]: "hang" };
+  r = await drain(SIX_HANG);
+  check(
+    "10. a timeout counts in failed: one hanging bill among six reads failed 1 and timedOut 1, uncharged",
+    r.failed === 1 && r.timedOut === 1 && r.upserted === 5 && r.outage === false && (await attempts(bill(1))) === 0,
+    { failed: r.failed, timedOut: r.timedOut, upserted: r.upserted, attempts: await attempts(bill(1)) },
+  );
+
+  // 11 (HO 858, HO 857's review): two bills hang and one answers 500, and none lands. The
+  // timeouts count toward the outage test, so the run is an outage and the 500 isn't charged.
+  // Read without them, the 500 alone is under OUTAGE_MIN_FAILURES and would be charged.
+  await seed(3);
+  modes = { [bill(1)]: "hang", [bill(2)]: "hang", [bill(3)]: "500" };
+  r = await drain(SIX_HANG);
+  check(
+    "11. a timeout counts toward the outage test: two hanging bills and a 500 with none landed read as an outage, the 500 uncharged",
+    r.outage === true && r.failed === 3 && r.timedOut === 2 && r.upserted === 0 && (await attempts(bill(3))) === 0 && r.queueAfter === 3,
+    { outage: r.outage, failed: r.failed, timedOut: r.timedOut, attempts500: await attempts(bill(3)), queueAfter: r.queueAfter },
   );
 } finally {
   db.close();
